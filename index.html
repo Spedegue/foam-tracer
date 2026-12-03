@@ -555,8 +555,8 @@ function renderToolList() {
   $('toolList').innerHTML = '';
   toolSettings.forEach((t, i) => {
     const row = document.createElement('div'); row.className = 'tool';
-    const bb = bboxOf(R.tools[i].outline);
-    row.innerHTML = `<div><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span><input value="${t.name}" data-k="name" style="width:9em"> <span class="dim">${(bb.x1 - bb.x0).toFixed(1)} × ${(bb.y1 - bb.y0).toFixed(1)} mm</span></div>
+    const rd = Core.rectDims(R.tools[i].outline); // size along the tool's own axes, not the sheet's
+    row.innerHTML = `<div><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span><input value="${t.name}" data-k="name" style="width:9em"> <span class="dim">${rd.l.toFixed(1)} × ${rd.w.toFixed(1)} mm</span></div>
       <select data-k="preset"><option value="flat">Flat/boxy</option><option value="rounded">Rounded</option><option value="none">No corr.</option></select>
       ${S.manualT === 'shown' ? `<label><input type="number" data-k="thickness" step="0.5" placeholder="auto" value="${t.thickness ?? ''}" style="width:5em"> mm</label>` : '<span></span>'}
       <div class="dim" style="grid-column:1/-1">${thickNote(i)}</div>`;
