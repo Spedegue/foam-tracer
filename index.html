@@ -290,6 +290,12 @@ function drawOverlay(r, scale) {
   for (const d of r.dets) {
     ctx.strokeStyle = (d.id === 4 || d.id === 5) ? '#4c9aff' : '#2fbf71';
     ctx.beginPath(); d.c.forEach((p, i) => { const [x, y] = P(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.closePath(); ctx.stroke();
+    if (d.id === 4 || d.id === 5) { // label the blocks so you can tell which is which
+      const [x, y] = P([(d.c[0][0] + d.c[2][0]) / 2, (d.c[0][1] + d.c[2][1]) / 2]);
+      ctx.font = `bold ${Math.round(22 * devicePixelRatio)}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.lineWidth = 4 * devicePixelRatio; ctx.strokeStyle = '#000'; ctx.strokeText(String(d.id), x, y);
+      ctx.fillStyle = '#4c9aff'; ctx.fillText(String(d.id), x, y); ctx.lineWidth = 3 * devicePixelRatio;
+    }
   }
   if (r.sheet.ok) {
     const g = geo(), w = g.work_area, Hi = r.sheet.Hinv;
