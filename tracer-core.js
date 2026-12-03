@@ -389,13 +389,99 @@
     cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, ker);
     cv.morphologyEx(mask, mask, cv.MORPH_OPEN, ker);
     ker.delete();
+    // Through-holes don't matter for a foam pocket: fill every blob's holes before anything else
+    fillHoles(cv, mask);
     let shadowCut = 0;
     if (opts.shadowSnap !== false) {
       // a second pass catches the stubs left where the shadow band turns a corner
       for (let pass = 0; pass < 2; pass++) { const r = cutSoftShadows(cv, gray, mask, ppm); shadowCut += r; if (r < 5) break; }
     }
+    // Bright or shiny parts (a polished blade, a chrome jaw) can be as light as the paper, so the
+    // threshold misses them. Their outline still shows as an edge: take regions that edges close
+    // off against a dark blob, provided they are textured rather than smooth like paper or shadow.
+    // This runs after the shadow cut, which would read such a part as a shadow band.
+    let added = 0;
+    if (opts.edgeFill !== false) { const extra = addEdgeBounded(cv, topRGBA, mask, valid, ppm); added = cv.countNonZero(extra); extra.delete(); }
     gray.delete(); valid.delete();
-    return { mask, threshold: thr, shadowCut };
+    return { mask, threshold: thr, shadowCut, edgeAdded: added };
+  }
+
+  function addEdgeBounded(cv, topRGBA, mask, valid, ppm) {
+    const g = new cv.Mat();
+    cv.cvtColor(topRGBA, g, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(g, g, new cv.Size(0, 0), Math.max(0.6, 0.15 * ppm));
+    const e = new cv.Mat();
+    cv.Canny(g, e, 20, 50);
+    cv.bitwise_and(e, valid, e);
+    const k3 = cv.Mat.ones(3, 3, cv.CV_8U);
+    cv.dilate(e, e, k3);
+    // u = blobs plus edges, with everything they enclose filled in, minus the blobs themselves
+    const u = new cv.Mat();
+    cv.bitwise_or(mask, e, u);
+    fillHoles(cv, u);
+    const notMask = new cv.Mat();
+    cv.bitwise_not(mask, notMask);
+    cv.bitwise_and(u, notMask, u);
+    // local contrast (std over ~1 mm) tells texture from smooth paper or shadow
+    const gf = new cv.Mat(); g.convertTo(gf, cv.CV_32F);
+    const g2 = new cv.Mat(); cv.multiply(gf, gf, g2);
+    const kw = Math.max(3, Math.round(ppm)) | 1;
+    const mu = new cv.Mat(), mu2 = new cv.Mat();
+    cv.blur(gf, mu, new cv.Size(kw, kw)); cv.blur(g2, mu2, new cv.Size(kw, kw));
+    // local paper brightness: average of the bare paper around, over ~15 mm
+    const pm = new cv.Mat(); cv.bitwise_or(mask, e, pm); cv.bitwise_not(pm, pm); cv.bitwise_and(pm, valid, pm);
+    const pf = new cv.Mat(); pm.convertTo(pf, cv.CV_32F, 1 / 255);
+    const gp = new cv.Mat(); cv.multiply(gf, pf, gp);
+    const kp = new cv.Size(Math.round(15 * ppm) | 1, Math.round(15 * ppm) | 1);
+    cv.blur(gp, gp, kp); cv.blur(pf, pf, kp);
+    const u0 = u.clone();
+    const M = mu.data32F, M2 = mu2.data32F, G = gf.data32F, GP = gp.data32F, PF = pf.data32F, U = u.data;
+    const sdAt = (i) => Math.sqrt(Math.max(0, M2[i] - M[i] * M[i]));
+    // a pale cast shadow (flash, or light through clear plastic) is smooth and a little darker
+    // than the paper beside it: never part of the tool. Dull metal is far darker than that.
+    for (let i = 0; i < U.length; i++) {
+      if (!U[i] || PF[i] < 0.05) continue;
+      const dp = GP[i] / PF[i] - G[i];
+      if (sdAt(i) < 4 && dp > 8 && dp < 45) U[i] = 0;
+    }
+    // drop the thin edge strings and rims: a real part is several mm across
+    const kk = Math.max(3, Math.round(2 * ppm)) | 1;
+    const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kk, kk));
+    cv.morphologyEx(u, u, cv.MORPH_OPEN, ker);
+    const dm = cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8U);
+    cv.dilate(mask, dm, k3, new cv.Point(-1, -1), 2);
+    const labels = new cv.Mat();
+    const nl = cv.connectedComponents(u, labels, 8, cv.CV_32S);
+    const L = labels.data32S, D = dm.data;
+    const sum = new Float64Array(nl), cnt = new Uint32Array(nl), touch = new Uint8Array(nl);
+    for (let i = 0; i < L.length; i++) {
+      const l = L[i]; if (!l) continue;
+      sum[l] += sdAt(i); cnt[l]++;
+      if (D[i]) touch[l] = 1;
+    }
+    const keep = new Uint8Array(nl);
+    const minArea = 10 * ppm * ppm;
+    for (let l = 1; l < nl; l++) keep[l] = touch[l] && cnt[l] >= minArea && sum[l] / cnt[l] >= 4 ? 1 : 0;
+    const extra = cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8U);
+    const xd = extra.data;
+    for (let i = 0; i < L.length; i++) if (keep[L[i]]) xd[i] = 255;
+    // dull patches inside a kept part look like pale shadow too: close those bays again, over
+    // ground the edges had enclosed only, so a shadow along the outside stays out
+    const kc = Math.round(6 * ppm) | 1;
+    const kerC = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(kc, kc));
+    cv.morphologyEx(extra, extra, cv.MORPH_CLOSE, kerC);
+    cv.bitwise_and(extra, u0, extra);
+    cv.bitwise_or(mask, extra, mask);
+    fillHoles(cv, mask);
+    for (const m of [g, e, k3, u, u0, kerC, notMask, ker, gf, g2, mu, mu2, pm, pf, gp, dm, labels]) m.delete();
+    return extra;
+  }
+
+  function fillHoles(cv, mask) {
+    const cs = new cv.MatVector(), h = new cv.Mat();
+    cv.findContours(mask, cs, h, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+    cv.drawContours(mask, cs, -1, new cv.Scalar(255), -1);
+    cs.delete(); h.delete();
   }
 
   /**
@@ -811,10 +897,10 @@
     gray.delete();
     const ppm = settings.ppm || 8;
     const top = warpTopDown(cv, rgba, sheet, geo, ppm);
-    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null, flatten: settings.flatten, shadowSnap: settings.shadowSnap });
+    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null, flatten: settings.flatten, shadowSnap: settings.shadowSnap, edgeFill: settings.edgeFill });
     if (settings.grabcutSeeds && settings.grabcutSeeds.length) {
       const m = grabcutRefine(cv, top, seg.mask, settings.grabcutSeeds, ppm);
-      seg.mask.delete(); seg = { mask: m, threshold: seg.threshold, shadowCut: seg.shadowCut };
+      seg.mask.delete(); seg = { mask: m, threshold: seg.threshold, shadowCut: seg.shadowCut, edgeAdded: seg.edgeAdded };
     }
     let raw = traceContours(cv, seg.mask, ppm, settings.minAreaMm2 ?? 150);
     // Drop blobs that touch a block's exclusion zone: that's the block's cast shadow or side,
@@ -828,7 +914,7 @@
         return !hit;
       });
     }
-    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, shadowCut: seg.shadowCut, raw, droppedNearBlocks,
+    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, shadowCut: seg.shadowCut, edgeAdded: seg.edgeAdded, raw, droppedNearBlocks,
       thick: raw.map((c) => { const e = estimateThickness(cv, top, c, blocks, ppm); delete e.scores; return e; }) };
     res.tools = buildOutlines(ClipperLib, raw, blocks, settings);
     res.ms = Date.now() - t0;
@@ -927,9 +1013,11 @@
       const den = l.score - 2 * best.score + rr.score;
       if (den < 0) T += 0.5 * 0.5 * (l.score - rr.score) / den;
     }
-    const ok = conf >= (opts.minConf ?? 2.5) && best.cnt >= 30;
+    // a tool lying flat rests on its broad face, so it is never thicker than it is wide
+    const tooThick = T > 1.05 * rectDims(contourMm).w;
+    const ok = conf >= (opts.minConf ?? 2.5) && best.cnt >= 30 && !tooThick;
     return { T: ok ? Math.round(T * 10) / 10 : null, Tpeak: T, conf, wallMm: best.cnt * stepMm,
-      reason: ok ? '' : 'side wall edge not clear', scores };
+      reason: ok ? '' : tooThick ? 'side wall reading is not plausible' : 'side wall edge not clear', scores };
   }
 
   /** Minimum-area bounding rectangle (rotating calipers on the hull): {w (short), l (long), angle}. */
