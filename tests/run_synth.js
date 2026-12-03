@@ -36,7 +36,11 @@ const names = process.argv.slice(4);
         return `mean ${mean >= 0 ? '+' : ''}${mean.toFixed(2)} max|${maxAbs.toFixed(2)}|`;
       };
       const rawSm = Core.smoothClosed(res.raw[k], 3);
-      console.log(`  ${tr.kind} T=${tr.thickness}: uncorrected ${errs(rawSm)} -> corrected ${errs(t.outline)}  (mm)`);
+      const th = res.thick[k];
+      const autoT = th.T ?? 10;
+      const ta = Core.buildOutlines(ClipperLib, [res.raw[k]], res.blocks, { ...settings, tools: [{ preset: tr.kind === 'prism' ? 'flat' : 'rounded', thickness: autoT }] })[0];
+      console.log(`    with auto/fallback T=${autoT}: corrected ${errs(ta.outline)}`);
+      console.log(`  ${tr.kind} T=${tr.thickness}: uncorrected ${errs(rawSm)} -> corrected ${errs(t.outline)}  (mm) | auto T=${th.T ?? '—'} (peak ${th.Tpeak ? th.Tpeak.toFixed(1) : '—'}, conf ${th.conf ? th.conf.toFixed(2) : '—'}, wall ${th.wallMm ?? 0} mm${th.reason ? ', ' + th.reason : ''})`);
     });
     rgba.delete(); res.top.delete(); res.mask.delete();
   }

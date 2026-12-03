@@ -84,9 +84,12 @@ def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0
             img = np.clip(img.astype(np.float32) * (1 - depth * sh), 0, 255).astype(np.uint8)
     # tools: stack of horizontal slices (union of projections = silhouette)
     for tool in tools:
-        for z, poly in tool_slices(tool):
+        sl = list(tool_slices(tool))
+        for j, (z, poly) in enumerate(sl):
             P = np.column_stack([poly, np.full(len(poly), z)])
-            fill(P, tool.get("gray", 40))
+            # optional distinct side-wall shade: every slice but the top one
+            col = tool.get("wall_gray", tool.get("gray", 40)) if j < len(sl) - 1 else tool.get("gray", 40)
+            fill(P, col)
 
     # blocks
     block_offsets = block_offsets or {}
@@ -192,6 +195,16 @@ def scenarios(geo):
     sq = [[mx - 41, my - 41], [mx + 41, my - 41], [mx + 41, my + 41], [mx - 41, my + 41]]
     yield "dark_box_cast_shadow", Cam([mx + 10, my - 20, 530], yaw=90), [
         dict(kind="prism", thickness=25, outline=sq, gray=60, shadow=(3, 18, 0.45)),
+    ], H, {}
+    box = [[mx - 41.4, my - 41.4], [mx + 41.4, my - 41.4], [mx + 41.4, my + 41.4], [mx - 41.4, my + 41.4]]
+    yield "box_walls_offset", Cam([mx + 15, my + 75, 620], yaw=90), [
+        dict(kind="prism", thickness=44.8, outline=box, gray=75, wall_gray=35, shadow=(2, -14, 0.5)),
+    ], H, {}
+    yield "spanner_walls", Cam([mx + 50, my + 10, 650], yaw=90), [
+        dict(kind="prism", thickness=9, outline=spanner(mx - 20, my, L=160, ang=85).tolist(), gray=150, wall_gray=95),
+    ], H, {}
+    yield "box_overhead", Cam([mx, my, 620], yaw=90), [
+        dict(kind="prism", thickness=44.8, outline=box, gray=75, wall_gray=35),
     ], H, {}
     yield "uneven_light", Cam([mx + 30, my, 750], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx - 15, my, L=170, ang=85).tolist()),

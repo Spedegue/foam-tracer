@@ -93,7 +93,7 @@
     <h2>Defaults</h2>
     <div class="row">
       <label>Tool shape <select id="defPreset"><option value="flat">Flat / boxy</option><option value="rounded">Rounded</option><option value="none">No correction</option></select></label>
-      <label>Thickness <input type="number" id="defT" step="1"> mm</label>
+      <label>Fallback thickness <input type="number" id="defT" step="1"> mm</label>
     </div>
     <div class="row">
       <label>Clearance <input type="number" id="clearance" step="0.5"> mm</label>
@@ -109,6 +109,9 @@
         <label>Min sharpness <input type="number" id="minSharp" step="10"></label>
         <label>Hold <input type="number" id="holdMs" step="100"> ms</label>
         <label>Min sheet markers <input type="number" id="minMarkers" step="1"></label>
+      </div>
+      <div class="row">
+        <label>Side view (lens off the tool, for automatic thickness) <select id="needSideView"><option value="yes">Required</option><option value="no">Not required</option></select></label>
       </div>
     </details>
   </div>
@@ -174,7 +177,7 @@ const geos = {};
 
 // ------------------------------------------------------------------ settings
 const DEFAULTS = { paper: 'A4', h4: 50, h5: 50, barH: 150, barV: 100, defPreset: 'flat', defT: 10, clearance: 2, notchD: 28,
-  maxTilt: 3.5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4 };
+  maxTilt: 3.5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4, needSideView: 'yes' };
 const NUM = new Set(['blockW', 'minBlocks', 'h4', 'h5', 'barH', 'barV', 'defT', 'clearance', 'notchD', 'maxTilt', 'minDist', 'maxDist', 'minSharp', 'holdMs', 'minMarkers']);
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('foamTracer.settings') || '{}')); } catch (e) {}
@@ -286,7 +289,7 @@ function liveLoop() {
     let r;
     try {
       r = Core.liveCheck(cv, img, geo(), { heights: heights(), minBlocks: S.minBlocks, minSheetMarkers: S.minMarkers, maxTiltDeg: S.maxTilt,
-        minDist: S.minDist, maxDist: S.maxDist, minSharp: S.minSharp }, detector);
+        minDist: S.minDist, maxDist: S.maxDist, minSharp: S.minSharp, needSideView: S.needSideView !== 'no' }, detector);
     } catch (e) { console.error(e); }
     img.delete();
     if (r) {
@@ -301,10 +304,10 @@ function liveLoop() {
   liveTimer = setTimeout(liveLoop, Math.max(0, 120 - (performance.now() - t0)));
 }
 
-const CHECK_ORDER = ['markers', 'blocks', 'tilt', 'distance', 'inside', 'sharp'];
+const CHECK_ORDER = ['markers', 'blocks', 'tilt', 'distance', 'view', 'inside', 'sharp'];
 // Short names for the small status row; the first failing check is shown big in #guide.
-const CHECK_NAME = { markers: 'Sheet', blocks: 'Blocks', tilt: 'Level', distance: 'Height', inside: 'In frame', sharp: 'Sharp' };
-const GUIDE_ORDER = ['markers', 'blocks', 'distance', 'tilt', 'inside', 'sharp'];
+const CHECK_NAME = { markers: 'Sheet', blocks: 'Blocks', tilt: 'Level', distance: 'Height', view: 'Side view', inside: 'In frame', sharp: 'Sharp' };
+const GUIDE_ORDER = ['markers', 'blocks', 'distance', 'tilt', 'inside', 'view', 'sharp'];
 function drawChecks(r) {
   $('checks').innerHTML = CHECK_ORDER.map((k) => `<span class="chip ${r.checks[k].ok ? 'ok' : ''}">${r.checks[k].ok ? '✓' : '✕'} ${CHECK_NAME[k]}</span>`).join('');
   const g = $('guide');
@@ -313,6 +316,7 @@ function drawChecks(r) {
   const c = r.checks[bad];
   let big, small;
   if (bad === 'distance' && c.dir) { big = c.dir === 'up' ? '⬆ Move the phone up' : '⬇ Move the phone down'; small = c.text.replace(/^[⬆⬇] /, ''); }
+  else if (bad === 'view') { big = 'Move the phone sideways'; small = 'keep the dot off the tool, so its sides show and its thickness can be measured'; }
   else if (bad === 'tilt' && c.dirs) { big = `Lift the ${c.dirs.join('-')} edge`; small = `tilted ${c.deg.toFixed(1)}° · bring the dot into the ring`; }
   else { big = c.text; small = CHECK_NAME[bad]; }
   g.innerHTML = `${big}<small>${small}</small>`;
@@ -491,7 +495,7 @@ function runPipeline(threshold, label) {
   if (!R.ok) { $('reviewInfo').innerHTML = `<span class="err">Could not read the sheet: ${R.reason}.</span>`; status('Ready'); drawReviewEmpty(); return; }
   if (label) R.label = label; else R.label = (R.label || '');
   // keep per-tool settings when re-thresholding (match by order)
-  toolSettings = R.raw.map((_, i) => toolSettings[i] || { name: `tool_${i + 1}`, preset: S.defPreset, thickness: S.defT, notches: [] });
+  toolSettings = R.raw.map((_, i) => toolSettings[i] || { name: `tool_${i + 1}`, preset: S.defPreset, thickness: null, notches: [] }); // null = measure automatically
   $('thr').value = R.threshold; $('thrVal').textContent = R.threshold;
   $('clearance2').value = S.clearance;
   rebuild();
@@ -508,8 +512,19 @@ function runPipeline(threshold, label) {
   status('Ready');
 }
 
+// Thickness used for a tool: what the user typed, else the one-photo measurement, else the default.
+function effThickness(i) {
+  const t = toolSettings[i];
+  if (t.thickness != null && !isNaN(t.thickness)) return { T: t.thickness, src: 'manual' };
+  if (t.preset === 'rounded') return { T: S.defT, src: 'default', reason: 'automatic measurement is for flat/boxy tools only; enter the diameter' };
+  if (t.preset === 'none') return { T: 0, src: 'manual' };
+  const a = R.thick && R.thick[i];
+  if (a && a.T != null) return { T: a.T, src: 'auto' };
+  return { T: S.defT, src: 'default', reason: a ? a.reason : '' };
+}
 function rebuild() {
-  R.tools = Core.buildOutlines(ClipperLib, R.raw, R.blocks, { ppm: R.ppm, clearanceMm: S.clearance, simplifyMm: 0.3, tools: toolSettings });
+  const eff = toolSettings.map((t, i) => Object.assign({}, t, { thickness: effThickness(i).T }));
+  R.tools = Core.buildOutlines(ClipperLib, R.raw, R.blocks, { ppm: R.ppm, clearanceMm: S.clearance, simplifyMm: 0.3, tools: eff });
   renderToolList(); drawReview();
 }
 
@@ -520,14 +535,23 @@ function renderToolList() {
     const bb = bboxOf(R.tools[i].outline);
     row.innerHTML = `<div><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span><input value="${t.name}" data-k="name" style="width:9em"> <span class="dim">${(bb.x1 - bb.x0).toFixed(1)} × ${(bb.y1 - bb.y0).toFixed(1)} mm</span></div>
       <select data-k="preset"><option value="flat">Flat/boxy</option><option value="rounded">Rounded</option><option value="none">No corr.</option></select>
-      <label><input type="number" data-k="thickness" step="1" value="${t.thickness}"> mm</label>`;
+      <label><input type="number" data-k="thickness" step="0.5" placeholder="auto" value="${t.thickness ?? ''}" style="width:5em"> mm</label>
+      <div class="dim" style="grid-column:1/-1">${thickNote(i)}</div>`;
     row.querySelector('select').value = t.preset;
     row.querySelectorAll('[data-k]').forEach((el) => el.addEventListener('change', () => {
-      const k = el.dataset.k; t[k] = k === 'thickness' ? parseFloat(el.value) : el.value; rebuild();
+      const k = el.dataset.k;
+      if (k === 'thickness') { const v = parseFloat(el.value); t.thickness = isNaN(v) ? null : v; } else t[k] = el.value;
+      rebuild();
     }));
     $('toolList').appendChild(row);
   });
   if (!toolSettings.length) $('toolList').innerHTML = '<p class="dim">No tool found. Try the threshold slider, or tap the tool in "Tap tool" mode.</p>';
+}
+function thickNote(i) {
+  const e = effThickness(i);
+  if (e.src === 'manual') return `Thickness ${e.T} mm (entered; clear the box to measure it automatically)`;
+  if (e.src === 'auto') return `Thickness measured from the photo: <b>${e.T.toFixed(0)} mm</b> (type a value to override)`;
+  return `<span class="warn">Thickness not measured${e.reason ? ': ' + e.reason : ''}. Using ${e.T} mm; type the real value, or rescan with the lens off to one side of the tool.</span>`;
 }
 const bboxOf = (p) => p.reduce((b, [x, y]) => ({ x0: Math.min(b.x0, x), y0: Math.min(b.y0, y), x1: Math.max(b.x1, x), y1: Math.max(b.y1, y) }), { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 });
 

@@ -57,6 +57,9 @@
   function createDetector(cv) {
     const dict = cv.getPredefinedDictionary(cv.DICT_4X4_50);
     const params = new cv.aruco_DetectorParameters();
+    // larger adaptive-threshold windows find low-contrast block tops (grey recesses in raking light)
+    params.adaptiveThreshWinSizeMax = 53;
+    params.adaptiveThreshWinSizeStep = 25;
     params.cornerRefinementMethod = cv.CORNER_REFINE_SUBPIX;
     params.cornerRefinementWinSize = 5;
     params.cornerRefinementMaxIterations = 50;
@@ -446,10 +449,21 @@
         const prof = new Float64Array(K + 3);
         for (let s = -1; s <= K + 1; s++) prof[s + 1] = at(qx + s * nx, qy + s * ny);
         const d = new Float64Array(K + 1);
+        // A shadow band is brighter than the object it borders: only allow a cut at s if the
+        // band [0, s) is clearly lighter than the 3 mm just inside the cut. This stops cuts into
+        // an object's own darker parts (side faces, shading across its top).
+        const cum = new Float64Array(K + 4); for (let j = 0; j < K + 3; j++) cum[j + 1] = cum[j] + prof[j];
+        const IN = Math.round(3 * ppm);
         let inside = true;
         for (let s = 0; s <= K; s++) {
           if (s > 2 && !inMask(qx + s * nx, qy + s * ny)) inside = false;
-          d[s] = inside ? (prof[s] - prof[s + 2]) / 2 * ppm : -1e9;
+          let ok = inside;
+          if (ok && s > 1) {
+            const band = (cum[s + 1] - cum[1]) / s;
+            const e = Math.min(K + 2, s + 1 + IN), inner = (cum[e + 1] - cum[s + 2]) / Math.max(1, e - s - 1);
+            ok = band - inner >= 10;
+          }
+          d[s] = ok ? (prof[s] - prof[s + 2]) / 2 * ppm : -1e9;
         }
         let m = -1e9; for (let s = 0; s <= ppm; s++) m = Math.max(m, d[s]);
         sharp[i] = m; D.push(d);
@@ -649,16 +663,26 @@
   function correctParallax(p, C, D, preset, T) {
     if (preset === 'none' || !T) return p.map((q) => q.slice());
     const nrm = normals(p, 4);
+    const n = p.length;
+    let ts = p.map((q, i) => {
+      if (preset === 'rounded') return T / 2;
+      const ux = q[0] - C[0], uy = q[1] - C[1];
+      const L = hypot(ux, uy) || 1;
+      const facing = (nrm[i][0] * ux + nrm[i][1] * uy) / L; // >0: edge faces away from C
+      return T * Math.min(1, Math.max(0, 0.5 + 4 * facing));
+    });
+    if (preset !== 'rounded' && n > 8) {
+      // Short stretches facing C (small notches, chamfers) are hidden under the magnified top
+      // edge next to them, so they take the neighbours' height: average t over ±2.5 mm of outline.
+      let per = 0; for (let i = 0; i < n; i++) per += hypot(p[(i + 1) % n][0] - p[i][0], p[(i + 1) % n][1] - p[i][1]);
+      const w = Math.min(Math.floor(n / 2) - 1, Math.max(1, Math.round(2.5 / (per / n))));
+      const cum = new Float64Array(3 * n + 1);
+      for (let j = 0; j < 3 * n; j++) cum[j + 1] = cum[j] + ts[j % n];
+      ts = ts.map((_, i) => (cum[n + i + w + 1] - cum[n + i - w]) / (2 * w + 1));
+    }
     return p.map((q, i) => {
       const ux = q[0] - C[0], uy = q[1] - C[1];
-      let t;
-      if (preset === 'rounded') t = T / 2;
-      else {
-        const L = hypot(ux, uy) || 1;
-        const facing = (nrm[i][0] * ux + nrm[i][1] * uy) / L; // >0: edge faces away from C
-        t = T * Math.min(1, Math.max(0, 0.5 + 4 * facing));
-      }
-      const f = (D - t) / D;
+      const f = (D - ts[i]) / D;
       return [C[0] + ux * f, C[1] + uy * f];
     });
   }
@@ -803,13 +827,110 @@
         return !hit;
       });
     }
-    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, shadowCut: seg.shadowCut, raw, droppedNearBlocks };
+    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, shadowCut: seg.shadowCut, raw, droppedNearBlocks,
+      thick: raw.map((c) => { const e = estimateThickness(cv, top, c, blocks, ppm); delete e.scores; return e; }) };
     res.tools = buildOutlines(ClipperLib, raw, blocks, settings);
     res.ms = Date.now() - t0;
     return res;
   }
 
   /** From raw traced contours to corrected, simplified, offset outlines. Cheap: rerun on any setting change. */
+  /**
+   * Thickness from one photo. On the sides of a flat-topped object that face the camera foot
+   * point C, the side wall is visible: the outline there is the BASE edge, and the TOP edge lies
+   * inside it at an inward offset (s - 1)·r, where r = (base point - C)·inward normal and
+   * s = D / (D - T). Search T so that, all along those sides, that predicted offset lands on an
+   * edge in the image (the wall/top boundary). Returns {T, conf, wallMm} or {T: null, reason}.
+   */
+  function estimateThickness(cv, topRGBA, contourMm, blocks, ppm, opts = {}) {
+    if (!blocks || !blocks.ok) return { T: null, reason: 'no reference blocks' };
+    const [Cx, Cy] = blocks.C, D = blocks.D;
+    const g = new cv.Mat();
+    cv.cvtColor(topRGBA, g, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(g, g, new cv.Size(0, 0), 0.25 * ppm);
+    const W = g.cols, H = g.rows, G = g.data;
+    // inside-distance map of this outline (mm): samples within 1 mm of any boundary are skipped,
+    // so the far side's own edge can't pose as a wall edge
+    const om = cv.Mat.zeros(H, W, cv.CV_8UC1);
+    fillPoly(cv, om, contourMm, ppm, 255);
+    const dist = new cv.Mat();
+    cv.distanceTransform(om, dist, cv.DIST_L2, 3);
+    const DT = dist.data32F;
+    const depth = (xm, ym) => { const x = Math.round(xm * ppm), y = Math.round(ym * ppm); return x < 0 || y < 0 || x >= W || y >= H ? 0 : DT[y * W + x] / ppm; };
+    const at = (xm, ym) => {
+      const x = xm * ppm, y = ym * ppm;
+      if (x < 0 || y < 0 || x >= W - 1 || y >= H - 1) return NaN;
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * W + x0;
+      return (G[i] * (1 - fx) + G[i + 1] * fx) * (1 - fy) + (G[i + W] * (1 - fx) + G[i + W + 1] * fx) * fy;
+    };
+    // resample the outline every 0.5 mm, with inward normals
+    const Q = []; let acc = 0; const stepMm = 0.5;
+    for (let i = 0; i < contourMm.length; i++) {
+      const a = contourMm[i], b = contourMm[(i + 1) % contourMm.length], L = hypot(b[0] - a[0], b[1] - a[1]);
+      while (acc <= L) { const t = L ? acc / L : 0; Q.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]); acc += stepMm; }
+      acc -= L;
+    }
+    const n = Q.length;
+    const sgn = polyArea(contourMm) > 0 ? 1 : -1;
+    const maxOff = opts.maxOffMm ?? 25, dS = 1 / ppm, NS = Math.round(maxOff / dS);
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const a = Q[(i - 4 + n) % n], b = Q[(i + 4) % n];
+      const tx = b[0] - a[0], ty = b[1] - a[1], l = hypot(tx, ty) || 1;
+      let nx = -ty / l * sgn, ny = tx / l * sgn;
+      if (depth(Q[i][0] + 1.5 * nx, Q[i][1] + 1.5 * ny) < depth(Q[i][0] - 1.5 * nx, Q[i][1] - 1.5 * ny)) { nx = -nx; ny = -ny; }
+      const r = (Q[i][0] - Cx) * nx + (Q[i][1] - Cy) * ny;
+      if (r < 5) continue; // this side faces away from the camera (or is end-on): no wall visible
+      // |d/ds| of brightness along the inward normal, until the ray leaves the object
+      const prof = new Float64Array(NS + 2).fill(NaN);
+      for (let k = 0; k <= NS + 1; k++) {
+        const x = Q[i][0] + nx * k * dS, y = Q[i][1] + ny * k * dS;
+        const dd = depth(x, y);
+        if (k * dS > 2 && dd < 0.5) break; // left the object
+        prof[k] = at(x, y);
+        if (k * dS > 1.5 && dd < 1.0) prof[k] = NaN; // near the opposite edge
+      }
+      const grad = new Float64Array(NS + 1).fill(NaN);
+      for (let k = 1; k < NS; k++) if (!isNaN(prof[k + 1]) && !isNaN(prof[k - 1])) grad[k] = Math.abs(prof[k + 1] - prof[k - 1]) / (2 * dS);
+      pts.push({ r, grad });
+    }
+    g.delete(); om.delete(); dist.delete();
+    const minOff = 0.9; // closer than this the outline's own edge dominates
+    const Tmax = Math.min(opts.maxT ?? 150, 0.4 * D);
+    const scores = [];
+    for (let T = 1; T <= Tmax; T += 0.5) {
+      const s = D / (D - T);
+      let sum = 0, cnt = 0;
+      for (const p of pts) {
+        const o = (s - 1) * p.r;
+        if (o < minOff || o >= maxOff - dS) continue;
+        const k = o / dS, k0 = Math.floor(k), f = k - k0;
+        const v = p.grad[k0] * (1 - f) + p.grad[k0 + 1] * f;
+        if (isNaN(v)) continue;
+        sum += v; cnt++;
+      }
+      scores.push({ T, score: cnt >= 30 ? sum / cnt : NaN, cnt });
+    }
+    const valid = scores.filter((x) => !isNaN(x.score));
+    if (valid.length < 10) return { T: null, reason: 'no side wall visible: hold the phone so the lens is not right above the tool', wallMm: pts.length * stepMm };
+    let best = valid[0];
+    for (const x of valid) if (x.score > best.score) best = x;
+    const sorted = valid.map((x) => x.score).sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    const conf = best.score / (med || 1);
+    // refine to the sub-step peak
+    const i = scores.indexOf(best);
+    let T = best.T;
+    const l = scores[i - 1], rr = scores[i + 1];
+    if (l && rr && !isNaN(l.score) && !isNaN(rr.score)) {
+      const den = l.score - 2 * best.score + rr.score;
+      if (den < 0) T += 0.5 * 0.5 * (l.score - rr.score) / den;
+    }
+    const ok = conf >= (opts.minConf ?? 2.5) && best.cnt >= 30;
+    return { T: ok ? Math.round(T * 10) / 10 : null, Tpeak: T, conf, wallMm: best.cnt * stepMm,
+      reason: ok ? '' : 'side wall edge not clear', scores };
+  }
+
   function buildOutlines(ClipperLib, raw, blocks, settings) {
     const ppm = settings.ppm || 8;
     return raw.map((c, i) => {
@@ -878,20 +999,23 @@
     }
     checks.sharp = { ok: sharp >= (s.minSharp ?? 150), text: sharp >= (s.minSharp ?? 150) ? 'sharp' : 'blurry: hold still' };
     // tool fully inside the work area
-    let tools = 0, touching = 0;
+    let tools = 0, touching = 0, overTool = 0;
     if (sheet.ok) {
       const ppm = 2;
       const top = warpTopDown(cv, rgba, sheet, geo, ppm);
-      const seg = segment(cv, top, geo, blocks.ok ? blocks : null, { ppm, threshold: null, closeMm: 2 });
+      const seg = segment(cv, top, geo, blocks.ok ? blocks : null, { ppm, threshold: null, closeMm: 2, shadowSnap: false });
       let cs = traceContours(cv, seg.mask, ppm, s.minAreaMm2 ?? 150);
       if (blocks.ok) { const zones = blockShadowPolys(geo, blocks, 4); cs = cs.filter((c) => !c.some((p) => zones.some((z) => pointInPoly(p, z)))); }
       const w = geo.work_area, m = 1.5;
       for (const c of cs) {
         tools++;
+        // one-photo thickness needs the side walls in view: the point below the lens must be off the tool
+        if (blocks.ok && (pointInPoly(blocks.C, c) || c.some(([x, y]) => hypot(x - blocks.C[0], y - blocks.C[1]) < 8))) overTool++;
         if (c.some(([x, y]) => x < w.x0 + m || y < w.y0 + m || x > w.x1 - m || y > w.y1 - m)) touching++;
       }
       top.delete(); seg.mask.delete();
     }
+    checks.view = { ok: s.needSideView === false || !overTool, text: overTool ? 'lens is over the tool: move the phone sideways' : 'side walls in view' };
     checks.inside = { ok: tools > 0 && touching === 0, text: tools === 0 ? 'no tool seen' : touching ? 'move tool inside the frame' : `${tools} tool${tools > 1 ? 's' : ''} inside` };
     gray.delete();
     const allOk = Object.values(checks).every((c) => c.ok);
@@ -901,7 +1025,7 @@
   return {
     liveCheck,
     applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
-    warpTopDown, segment, grabcutRefine, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    warpTopDown, segment, grabcutRefine, estimateThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
     offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
   };
 });
