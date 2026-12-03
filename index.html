@@ -121,6 +121,7 @@
   <div id="hold">Hold still…</div>
   <div id="scanbar">
     <button id="btnCancel">Cancel</button>
+    <button id="btnTorch" style="display:none" aria-pressed="false">Torch off</button>
     <label id="zoomWrap" style="display:none">Zoom <input type="range" id="zoom" min="1" max="4" step="0.1" value="1"></label>
     <button id="btnShoot" class="primary">Capture now</button>
   </div>
@@ -235,9 +236,29 @@ async function startScan() {
     const apply = () => track.applyConstraints({ advanced: [{ zoom: parseFloat(z.value) }] }).catch(() => {});
     z.oninput = apply; apply();
   }
+  // Torch (Android Chrome exposes it as a track constraint; iOS Safari doesn't, so the button stays hidden)
+  torchOn = false;
+  const tb = $('btnTorch');
+  if (caps.torch) {
+    tb.style.display = '';
+    tb.onclick = () => setTorch(!torchOn);
+    if (S.torch) setTorch(true); else setTorch(false, true);
+  } else tb.style.display = 'none';
   if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
   goodSince = 0; capturing = false;
   liveLoop();
+}
+
+let torchOn = false;
+async function setTorch(on, quiet) {
+  if (!track) return;
+  try { await track.applyConstraints({ advanced: [{ torch: on }] }); torchOn = on; }
+  catch (e) { torchOn = false; if (!quiet) status('Torch not available'); }
+  const tb = $('btnTorch');
+  tb.textContent = torchOn ? 'Torch on' : 'Torch off';
+  tb.setAttribute('aria-pressed', String(torchOn));
+  tb.classList.toggle('primary', torchOn);
+  if (!quiet) { S.torch = torchOn; save(); }
 }
 
 function stopScan() {
@@ -327,7 +348,16 @@ async function capture(manual) {
       try {
         const ic = new ImageCapture(track);
         let opts = {};
-        try { const pc = await ic.getPhotoCapabilities(); if (pc.imageWidth) opts = { imageWidth: pc.imageWidth.max, imageHeight: pc.imageHeight.max }; } catch (e) {}
+        try {
+          const pc = await ic.getPhotoCapabilities();
+          if (pc.imageWidth) opts = { imageWidth: pc.imageWidth.max, imageHeight: pc.imageHeight.max };
+          // Light the still the way the live view was lit: some phones drop the torch while
+          // taking a photo, so with the torch on ask for the flash (same LED); with it off,
+          // make sure an 'auto' flash doesn't fire and change the shadows.
+          const fl = pc.fillLightMode || [];
+          if (torchOn && fl.includes('flash')) opts.fillLightMode = 'flash';
+          else if (!torchOn && fl.includes('off')) opts.fillLightMode = 'off';
+        } catch (e) {}
         const blob = await ic.takePhoto(opts);
         bitmap = await createImageBitmap(blob);
         how = 'takePhoto';
