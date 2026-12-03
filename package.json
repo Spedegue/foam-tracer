@@ -1,0 +1,14 @@
+{
+  "name": "foam-tracer",
+  "private": true,
+  "description": "Phone web app: photo of tools on a reference sheet -> mm-accurate SVG/DXF for laser-cut foam inserts",
+  "scripts": {
+    "synth": "python3 tools/synth.py geometry_A4.json sheets/sheet_A4_10ppm.png tests/synth && python3 tests/to_rgba.py tests/synth",
+    "test": "node tests/run_synth.js tests/synth geometry_A4.json straight_1m offset_tilt_0p7m close_0p45m_thick block_misplaced_1mm"
+  },
+  "devDependencies": {
+    "@techstark/opencv-js": "5.0.0-release.1",
+    "clipper-lib": "6.4.2",
+    "playwright": "*"
+  }
+}

@@ -1,0 +1,605 @@
+/*
+ * tracer-core.js: geometry + image pipeline for the photo-to-foam-insert tracer.
+ * Works in the browser (window.TracerCore) and in Node (module.exports) so the same code is
+ * tested against synthetic photos. Every function that needs OpenCV takes `cv` as an argument.
+ *
+ * Coordinates: "sheet mm" = origin at the sheet's top-left, x right, y down.
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.TracerCore = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  // ---------------------------------------------------------------- small maths helpers
+  const applyH = (H, x, y) => {
+    const w = H[6] * x + H[7] * y + H[8];
+    return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w];
+  };
+  const invert3 = (m) => {
+    const [a, b, c, d, e, f, g, h, i] = m;
+    const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    const det = a * A + b * B + c * C;
+    return [A / det, -(b * i - c * h) / det, (b * f - c * e) / det,
+      B / det, (a * i - c * g) / det, -(a * f - c * d) / det,
+      C / det, -(a * h - b * g) / det, (a * e - b * d) / det];
+  };
+  const polyArea = (p) => {
+    let s = 0;
+    for (let i = 0, n = p.length; i < n; i++) {
+      const [x1, y1] = p[i], [x2, y2] = p[(i + 1) % n];
+      s += x1 * y2 - x2 * y1;
+    }
+    return s / 2;
+  };
+  const hypot = Math.hypot;
+
+  /** Scale the geometry for a sheet that printed slightly off-size (measured bars in mm). */
+  function scaledGeometry(geo, measuredH = 150, measuredV = 100, opts = {}) {
+    const sx = measuredH / geo.check_bars.horizontal.length;
+    const sy = measuredV / geo.check_bars.vertical.length;
+    const g = JSON.parse(JSON.stringify(geo));
+    for (const k in g.markers) g.markers[k].corners = g.markers[k].corners.map(([x, y]) => [x * sx, y * sy]);
+    for (const b of g.blocks) {
+      b.base_center = [b.base_center[0] * sx, b.base_center[1] * sy];
+      // 3D-printed top markers are exact; paper ones printed with the sheet share its scale error
+      if (opts.paperTops) b.top_marker_size *= (sx + sy) / 2;
+      if (opts.blockSize) b.base_size = opts.blockSize;
+    }
+    const w = g.work_area;
+    g.work_area = { x0: w.x0 * sx, y0: w.y0 * sy, x1: w.x1 * sx, y1: w.y1 * sy };
+    g.width_mm *= sx; g.height_mm *= sy;
+    g._scale = [sx, sy];
+    return g;
+  }
+
+  // ---------------------------------------------------------------- marker detection
+  function createDetector(cv) {
+    const dict = cv.getPredefinedDictionary(cv.DICT_4X4_50);
+    const params = new cv.aruco_DetectorParameters();
+    params.cornerRefinementMethod = cv.CORNER_REFINE_SUBPIX;
+    params.cornerRefinementWinSize = 5;
+    params.cornerRefinementMaxIterations = 50;
+    params.cornerRefinementMinAccuracy = 0.01;
+    const refine = new cv.aruco_RefineParameters(10, 3, true);
+    const det = new cv.aruco_ArucoDetector(dict, params, refine);
+    return {
+      /** gray: CV_8UC1 Mat. Returns [{id, c: [[x,y] TL,TR,BR,BL]}] in that image's pixels. */
+      detect(gray) {
+        const corners = new cv.MatVector(), ids = new cv.Mat(), rej = new cv.MatVector();
+        det.detectMarkers(gray, corners, ids, rej);
+        const out = [];
+        for (let i = 0, n = ids.rows * ids.cols; i < n; i++) {
+          const d = corners.get(i).data32F;
+          out.push({ id: ids.data32S[i], c: [[d[0], d[1]], [d[2], d[3]], [d[4], d[5]], [d[6], d[7]]] });
+        }
+        corners.delete(); ids.delete(); rej.delete();
+        return out;
+      },
+      delete() { det.delete(); params.delete(); refine.delete(); dict.delete && dict.delete(); },
+    };
+  }
+
+  /** Homography image px -> sheet mm from the flat (paper) markers. */
+  function solveSheet(cv, dets, geo) {
+    const src = [], dst = [], used = [];
+    for (const d of dets) {
+      const m = geo.markers[String(d.id)];
+      if (!m) continue;
+      used.push(d.id);
+      for (let k = 0; k < 4; k++) { src.push(d.c[k][0], d.c[k][1]); dst.push(m.corners[k][0], m.corners[k][1]); }
+    }
+    if (used.length < 2) return { ok: false, used, reason: 'need at least 2 sheet markers' };
+    const s = cv.matFromArray(src.length / 2, 1, cv.CV_64FC2, src);
+    const t = cv.matFromArray(dst.length / 2, 1, cv.CV_64FC2, dst);
+    const mask = new cv.Mat();
+    const Hm = cv.findHomography(s, t, cv.RANSAC, 1.0, mask);
+    s.delete(); t.delete(); mask.delete();
+    if (Hm.empty()) { Hm.delete(); return { ok: false, used, reason: 'homography failed' }; }
+    const H = Array.from(Hm.data64F); Hm.delete();
+    let se = 0, worst = 0;
+    for (let i = 0; i < src.length / 2; i++) {
+      const [x, y] = applyH(H, src[2 * i], src[2 * i + 1]);
+      const e = hypot(x - dst[2 * i], y - dst[2 * i + 1]);
+      se += e * e; worst = Math.max(worst, e);
+    }
+    const rms = Math.sqrt(se / (src.length / 2));
+    // local resolution at the sheet centre (px per mm), for quality checks
+    const Hinv = invert3(H);
+    const cx = geo.width_mm / 2, cy = geo.height_mm / 2;
+    const a = applyH(Hinv, cx, cy), b = applyH(Hinv, cx + 10, cy);
+    const pxPerMm = hypot(b[0] - a[0], b[1] - a[1]) / 10;
+    return { ok: true, H, Hinv, used, rmsMm: rms, worstMm: worst, pxPerMm };
+  }
+
+  /**
+   * Camera foot point C (sheet mm) and height D (mm) from the raised block markers.
+   * A point at height h maps (through the paper homography) to C + s (P - C), s = D / (D - h).
+   * heights: {4: mm, 5: mm} measured block heights.
+   */
+  function solveBlocks(dets, sheet, geo, heights) {
+    const obs = [];
+    for (const b of geo.blocks) {
+      const d = dets.find((q) => q.id === b.id);
+      const h = heights[b.id] ?? b.nominal_height;
+      if (!d) continue;
+      const q = d.c.map(([x, y]) => applyH(sheet.H, x, y));
+      const qc = [q.reduce((s, p) => s + p[0], 0) / 4, q.reduce((s, p) => s + p[1], 0) / 4];
+      const sSize = Math.sqrt(Math.abs(polyArea(q))) / b.top_marker_size;
+      const p = b.base_center;
+      const Dsz = sSize * h / (sSize - 1);
+      const Csz = [(qc[0] - sSize * p[0]) / (1 - sSize), (qc[1] - sSize * p[1]) / (1 - sSize)];
+      obs.push({ id: b.id, h, p, qc, q, sSize, Dsz, Csz });
+    }
+    if (!obs.length) return { ok: false, n: 0, reason: 'no reference block seen' };
+    if (obs.some((o) => !(o.sSize > 1.0005))) return { ok: false, n: obs.length, obs, reason: 'block marker not magnified (height wrong?)' };
+
+    // Joint least squares over (Cx, Cy, D): centroid equations + size equations.
+    const SIZE_W = 100; // a 0.003 magnification error ~ 0.3 mm of centroid error
+    let x = [obs.reduce((s, o) => s + o.Csz[0], 0) / obs.length,
+      obs.reduce((s, o) => s + o.Csz[1], 0) / obs.length,
+      obs.reduce((s, o) => s + o.Dsz, 0) / obs.length];
+    const resid = (v) => {
+      const r = [];
+      for (const o of obs) {
+        const s = v[2] / (v[2] - o.h);
+        r.push(v[0] + s * (o.p[0] - v[0]) - o.qc[0], v[1] + s * (o.p[1] - v[1]) - o.qc[1]);
+        r.push((s - o.sSize) * SIZE_W);
+      }
+      return r;
+    };
+    for (let it = 0; it < 20; it++) {
+      const r0 = resid(x);
+      const J = [];
+      const steps = [0.01, 0.01, 0.1];
+      for (let k = 0; k < 3; k++) {
+        const v = x.slice(); v[k] += steps[k];
+        const r1 = resid(v);
+        J.push(r1.map((ri, i) => (ri - r0[i]) / steps[k]));
+      }
+      // normal equations (3x3), with a little damping
+      const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], g = [0, 0, 0];
+      for (let i = 0; i < r0.length; i++) {
+        for (let a = 0; a < 3; a++) {
+          g[a] += J[a][i] * r0[i];
+          for (let b = 0; b < 3; b++) A[a][b] += J[a][i] * J[b][i];
+        }
+      }
+      for (let a = 0; a < 3; a++) A[a][a] *= 1.001;
+      const Ai = invert3(A.flat());
+      const dx = [0, 1, 2].map((a) => -(Ai[3 * a] * g[0] + Ai[3 * a + 1] * g[1] + Ai[3 * a + 2] * g[2]));
+      x = x.map((v, k) => v + dx[k]);
+      if (Math.abs(dx[2]) < 0.01 && Math.abs(dx[0]) < 0.001 && Math.abs(dx[1]) < 0.001) break;
+    }
+    const r = resid(x);
+    let ce = 0;
+    for (let i = 0; i < obs.length; i++) ce += r[3 * i] ** 2 + r[3 * i + 1] ** 2;
+    const fitRmsMm = Math.sqrt(ce / obs.length);
+    const dSpread = obs.length > 1 ? Math.abs(obs[0].Dsz - obs[1].Dsz) / x[2] : 0;
+    return { ok: true, n: obs.length, C: [x[0], x[1]], D: x[2], fitRmsMm, dSpread, obs };
+  }
+
+  /** Tilt of the optical axis from vertical (deg): the image centre's ray hits the paper D·tanθ from C. */
+  function tiltDeg(sheet, blocks, imgW, imgH) {
+    const P0 = applyH(sheet.H, imgW / 2, imgH / 2);
+    return Math.atan2(hypot(P0[0] - blocks.C[0], P0[1] - blocks.C[1]), blocks.D) * 180 / Math.PI;
+  }
+
+  function sharpness(cv, gray, roi) {
+    let g = gray;
+    if (roi) g = gray.roi(roi);
+    const lap = new cv.Mat(), mean = new cv.Mat(), sd = new cv.Mat();
+    cv.Laplacian(g, lap, cv.CV_64F, 1);
+    cv.meanStdDev(lap, mean, sd);
+    const v = sd.data64F[0] ** 2;
+    lap.delete(); mean.delete(); sd.delete();
+    if (roi) g.delete();
+    return v;
+  }
+
+  // ---------------------------------------------------------------- top-down image + segmentation
+  function warpTopDown(cv, src, sheet, geo, ppm) {
+    const S = [ppm, 0, 0, 0, ppm, 0, 0, 0, 1];
+    const H = sheet.H;
+    const M = [];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) M.push(S[3 * r] * H[c] + S[3 * r + 1] * H[3 + c] + S[3 * r + 2] * H[6 + c]);
+    const Mm = cv.matFromArray(3, 3, cv.CV_64F, M);
+    const dst = new cv.Mat();
+    const size = new cv.Size(Math.round(geo.width_mm * ppm), Math.round(geo.height_mm * ppm));
+    cv.warpPerspective(src, dst, Mm, size, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(255, 255, 255, 255));
+    Mm.delete();
+    return dst;
+  }
+
+  /** Region (sheet mm polygon) hidden by each raised block: hull of its base and its projected top. */
+  function blockShadowPolys(geo, blocks, marginMm = 3) {
+    const out = [];
+    for (const b of geo.blocks) {
+      const h = (blocks.obs.find((o) => o.id === b.id) || {}).h ?? b.nominal_height;
+      const s = blocks.D / (blocks.D - h);
+      const half = b.base_size / 2 + marginMm;
+      const [cx, cy] = b.base_center;
+      const sq = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => [cx + u * half, cy + v * half]);
+      const top = sq.map(([x, y]) => [blocks.C[0] + s * (x - blocks.C[0]), blocks.C[1] + s * (y - blocks.C[1])]);
+      out.push(convexHull(sq.concat(top)));
+    }
+    return out;
+  }
+
+  function convexHull(pts) {
+    const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const lo = [], up = [];
+    for (const q of p) { while (lo.length >= 2 && cross(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+    for (const q of p.slice().reverse()) { while (up.length >= 2 && cross(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop(); up.push(q); }
+    return lo.slice(0, -1).concat(up.slice(0, -1));
+  }
+
+  /**
+   * Binary mask (255 = tool) of the top-down image. Pixels outside the work area and under the
+   * blocks are forced to background.
+   * opts: {threshold: 0-255 | null for Otsu, ppm, closeMm}
+   */
+  function segment(cv, topRGBA, geo, blocks, opts) {
+    const ppm = opts.ppm;
+    const gray = new cv.Mat();
+    cv.cvtColor(topRGBA, gray, cv.COLOR_RGBA2GRAY);
+    cv.GaussianBlur(gray, gray, new cv.Size(0, 0), Math.max(0.6, 0.15 * ppm));
+    const valid = cv.Mat.zeros(gray.rows, gray.cols, cv.CV_8UC1);
+    const w = geo.work_area;
+    cv.rectangle(valid, new cv.Point(Math.round(w.x0 * ppm), Math.round(w.y0 * ppm)),
+      new cv.Point(Math.round(w.x1 * ppm), Math.round(w.y1 * ppm)), new cv.Scalar(255), -1);
+    if (blocks && blocks.ok) {
+      for (const poly of blockShadowPolys(geo, blocks)) fillPoly(cv, valid, poly, ppm, 0);
+    }
+    // Otsu over the valid region only
+    let thr = opts.threshold;
+    if (thr == null) thr = otsu(gray, valid);
+    const mask = new cv.Mat();
+    cv.threshold(gray, mask, thr, 255, cv.THRESH_BINARY_INV);
+    cv.bitwise_and(mask, valid, mask);
+    const k = Math.max(1, Math.round((opts.closeMm ?? 1.0) * ppm)) | 1;
+    const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k));
+    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, ker);
+    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, ker);
+    ker.delete(); gray.delete(); valid.delete();
+    return { mask, threshold: thr };
+  }
+
+  function otsu(gray, valid) {
+    const hist = new Float64Array(256);
+    const g = gray.data, v = valid.data;
+    let n = 0;
+    for (let i = 0; i < g.length; i++) if (v[i]) { hist[g[i]]++; n++; }
+    if (!n) return 128;
+    let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+    let sumB = 0, wB = 0, best = 0, mid = 128;
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t]; if (!wB) continue;
+      const wF = n - wB; if (!wF) break;
+      sumB += t * hist[t];
+      const mB = sumB / wB, mF = (sum - sumB) / wF;
+      const between = wB * wF * (mB - mF) ** 2;
+      // Otsu picks the split; the edge itself sits halfway between the two class means
+      // (an Otsu value skewed by a big white area would bias every outline outward).
+      if (between > best) { best = between; mid = Math.round((mB + mF) / 2); }
+    }
+    return mid;
+  }
+
+  function fillPoly(cv, mat, polyMm, ppm, value) {
+    const flat = [];
+    for (const [x, y] of polyMm) flat.push(Math.round(x * ppm), Math.round(y * ppm));
+    const pts = cv.matFromArray(polyMm.length, 1, cv.CV_32SC2, flat);
+    const mv = new cv.MatVector(); mv.push_back(pts);
+    cv.fillPoly(mat, mv, new cv.Scalar(value, value, value, 255));
+    mv.delete(); pts.delete();
+  }
+
+  /**
+   * GrabCut refinement for shiny tools. seeds: [[x_mm, y_mm]] taps on the tool.
+   * Runs at a reduced resolution and returns a new full-size mask.
+   */
+  function grabcutRefine(cv, topRGBA, initMask, seeds, ppm, gcPpm = 3) {
+    const f = gcPpm / ppm;
+    const small = new cv.Mat(), rgb = new cv.Mat(), m0 = new cv.Mat();
+    cv.resize(topRGBA, small, new cv.Size(0, 0), f, f, cv.INTER_AREA);
+    cv.cvtColor(small, rgb, cv.COLOR_RGBA2RGB);
+    cv.resize(initMask, m0, new cv.Size(rgb.cols, rgb.rows), 0, 0, cv.INTER_NEAREST);
+    const gc = new cv.Mat(rgb.rows, rgb.cols, cv.CV_8UC1);
+    // probable FG where thresholded, probable BG elsewhere; dilated band stays probable
+    const dil = new cv.Mat();
+    const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(15, 15));
+    cv.dilate(m0, dil, ker);
+    for (let i = 0; i < gc.data.length; i++) gc.data[i] = m0.data[i] ? cv.GC_PR_FGD : (dil.data[i] ? cv.GC_PR_BGD : cv.GC_BGD);
+    for (const [x, y] of seeds) cv.circle(gc, new cv.Point(Math.round(x * gcPpm), Math.round(y * gcPpm)), 4, new cv.Scalar(cv.GC_FGD), -1);
+    const bgd = new cv.Mat(), fgd = new cv.Mat();
+    cv.grabCut(rgb, gc, new cv.Rect(), bgd, fgd, 4, cv.GC_INIT_WITH_MASK);
+    const outSmall = new cv.Mat(gc.rows, gc.cols, cv.CV_8UC1);
+    for (let i = 0; i < gc.data.length; i++) outSmall.data[i] = (gc.data[i] === cv.GC_FGD || gc.data[i] === cv.GC_PR_FGD) ? 255 : 0;
+    const out = new cv.Mat();
+    cv.resize(outSmall, out, new cv.Size(initMask.cols, initMask.rows), 0, 0, cv.INTER_LINEAR);
+    cv.threshold(out, out, 127, 255, cv.THRESH_BINARY);
+    [small, rgb, m0, gc, dil, ker, bgd, fgd, outSmall].forEach((m) => m.delete());
+    return out;
+  }
+
+  /** Outer contours of the mask in sheet mm, largest first, specks below minAreaMm2 dropped. */
+  function traceContours(cv, mask, ppm, minAreaMm2 = 150) {
+    const cs = new cv.MatVector(), hier = new cv.Mat();
+    cv.findContours(mask, cs, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+    const out = [];
+    for (let i = 0; i < cs.size(); i++) {
+      const c = cs.get(i);
+      const d = c.data32S;
+      const pts = [];
+      for (let k = 0; k < d.length; k += 2) pts.push([d[k] / ppm, d[k + 1] / ppm]);
+      c.delete();
+      const a = Math.abs(polyArea(pts));
+      if (a >= minAreaMm2) out.push(pts);
+    }
+    cs.delete(); hier.delete();
+    out.sort((a, b) => Math.abs(polyArea(b)) - Math.abs(polyArea(a)));
+    // make every contour counter-clockwise in a y-down frame (positive polyArea = clockwise on screen)
+    return out.map((p) => (polyArea(p) < 0 ? p.reverse() : p));
+  }
+
+  // ---------------------------------------------------------------- outline geometry
+  /** Circular moving-average smoothing (radius in points). */
+  function smoothClosed(p, r) {
+    if (r < 1) return p;
+    const n = p.length, out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      let sx = 0, sy = 0;
+      for (let k = -r; k <= r; k++) { const q = p[(i + k + n) % n]; sx += q[0]; sy += q[1]; }
+      out[i] = [sx / (2 * r + 1), sy / (2 * r + 1)];
+    }
+    return out;
+  }
+
+  /** Outward unit normals for a closed polygon with polyArea > 0 (y-down, i.e. clockwise on screen). */
+  function normals(p, k = 3) {
+    const n = p.length;
+    return p.map((_, i) => {
+      const a = p[(i - k + n) % n], b = p[(i + k) % n];
+      const tx = b[0] - a[0], ty = b[1] - a[1];
+      const L = hypot(tx, ty) || 1;
+      // with polyArea > 0 in y-down coords the interior is to the right of travel; outward = left
+      return [ty / L, -tx / L];
+    });
+  }
+
+  /**
+   * Parallax correction. preset: 'flat' (vertical sides: the far side shows the top edge at
+   * height T, the near side the bottom edge), 'rounded' (widest point at T/2), 'none'.
+   */
+  function correctParallax(p, C, D, preset, T) {
+    if (preset === 'none' || !T) return p.map((q) => q.slice());
+    const nrm = normals(p, 4);
+    return p.map((q, i) => {
+      const ux = q[0] - C[0], uy = q[1] - C[1];
+      let t;
+      if (preset === 'rounded') t = T / 2;
+      else {
+        const L = hypot(ux, uy) || 1;
+        const facing = (nrm[i][0] * ux + nrm[i][1] * uy) / L; // >0: edge faces away from C
+        t = T * Math.min(1, Math.max(0, 0.5 + 4 * facing));
+      }
+      const f = (D - t) / D;
+      return [C[0] + ux * f, C[1] + uy * f];
+    });
+  }
+
+  /** Ramer-Douglas-Peucker on a closed polygon. */
+  function simplifyClosed(p, eps) {
+    if (p.length < 4) return p;
+    // split at the two farthest-apart points
+    let i0 = 0, i1 = 0, best = -1;
+    for (let i = 0; i < p.length; i++) {
+      const d = hypot(p[i][0] - p[0][0], p[i][1] - p[0][1]);
+      if (d > best) { best = d; i1 = i; }
+    }
+    const a = p.slice(i0, i1 + 1), b = p.slice(i1).concat([p[0]]);
+    const ra = rdp(a, eps), rb = rdp(b, eps);
+    return ra.slice(0, -1).concat(rb.slice(0, -1));
+  }
+  function rdp(pts, eps) {
+    if (pts.length < 3) return pts;
+    const keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
+    const stack = [[0, pts.length - 1]];
+    while (stack.length) {
+      const [s, e] = stack.pop();
+      const [x1, y1] = pts[s], [x2, y2] = pts[e];
+      const dx = x2 - x1, dy = y2 - y1, L = hypot(dx, dy) || 1e-9;
+      let idx = -1, dmax = 0;
+      for (let i = s + 1; i < e; i++) {
+        const d = Math.abs(dy * pts[i][0] - dx * pts[i][1] + x2 * y1 - y2 * x1) / L;
+        if (d > dmax) { dmax = d; idx = i; }
+      }
+      if (dmax > eps) { keep[idx] = 1; stack.push([s, idx], [idx, e]); }
+    }
+    return pts.filter((_, i) => keep[i]);
+  }
+
+  /** Offset outward with Clipper (round joins); returns the largest resulting outer polygon(s). */
+  function offsetPolys(ClipperLib, polys, deltaMm, extraCircles = []) {
+    const SC = 1000;
+    const toPath = (p) => p.map(([x, y]) => ({ X: Math.round(x * SC), Y: Math.round(y * SC) }));
+    const co = new ClipperLib.ClipperOffset(2, 0.02 * SC);
+    for (const p of polys) co.AddPath(toPath(p), ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+    let sol = new ClipperLib.Paths();
+    co.Execute(sol, deltaMm * SC);
+    if (extraCircles.length) {
+      const c = new ClipperLib.Clipper();
+      c.AddPaths(sol, ClipperLib.PolyType.ptSubject, true);
+      for (const [cx, cy, r] of extraCircles) {
+        const circ = [];
+        const n = Math.max(24, Math.ceil(2 * Math.PI * r / 0.5));
+        for (let i = 0; i < n; i++) circ.push([cx + r * Math.cos(2 * Math.PI * i / n), cy + r * Math.sin(2 * Math.PI * i / n)]);
+        c.AddPath(toPath(circ), ClipperLib.PolyType.ptClip, true);
+      }
+      const u = new ClipperLib.Paths();
+      c.Execute(ClipperLib.ClipType.ctUnion, u, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero);
+      sol = u;
+    }
+    // keep outer rings only (positive orientation in Clipper = outer)
+    return sol.filter((p) => ClipperLib.Clipper.Orientation(p)).map((p) => p.map((q) => [q.X / SC, q.Y / SC]));
+  }
+
+  // ---------------------------------------------------------------- exports
+  function bbox(polys) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of polys) for (const [x, y] of p) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+    return { x0, y0, x1, y1 };
+  }
+
+  /** items: [{name, polys: [[[x,y]...]]}], sheet mm. Output is cropped with a margin, origin at top-left. */
+  function toSVG(items, marginMm = 5) {
+    const b = bbox(items.flatMap((it) => it.polys));
+    const ox = b.x0 - marginMm, oy = b.y0 - marginMm;
+    const W = (b.x1 - b.x0 + 2 * marginMm), H = (b.y1 - b.y0 + 2 * marginMm);
+    const f = (v) => v.toFixed(3);
+    let s = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${f(W)}mm" height="${f(H)}mm" viewBox="0 0 ${f(W)} ${f(H)}">\n`;
+    for (const it of items) {
+      const id = it.name.replace(/[^A-Za-z0-9_-]+/g, '_');
+      s += `  <g id="${id}">\n`;
+      for (const p of it.polys) {
+        s += `    <path fill="none" stroke="#000" stroke-width="0.1" d="M${p.map(([x, y]) => `${f(x - ox)},${f(y - oy)}`).join(' L')} Z"/>\n`;
+      }
+      s += '  </g>\n';
+    }
+    return s + '</svg>\n';
+  }
+
+  /** DXF R12 (AC1009), closed POLYLINEs, one layer per item, mm, Y up. */
+  function toDXF(items, marginMm = 5) {
+    const b = bbox(items.flatMap((it) => it.polys));
+    const ox = b.x0 - marginMm, oyTop = b.y1 + marginMm;
+    const L = [];
+    const g = (code, val) => L.push(String(code), String(val));
+    g(0, 'SECTION'); g(2, 'HEADER'); g(9, '$ACADVER'); g(1, 'AC1009'); g(9, '$INSUNITS'); g(70, 4); g(0, 'ENDSEC');
+    g(0, 'SECTION'); g(2, 'TABLES'); g(0, 'TABLE'); g(2, 'LAYER'); g(70, items.length);
+    items.forEach((it, i) => { g(0, 'LAYER'); g(2, layerName(it.name)); g(70, 0); g(62, (i % 6) + 1); g(6, 'CONTINUOUS'); });
+    g(0, 'ENDTAB'); g(0, 'ENDSEC');
+    g(0, 'SECTION'); g(2, 'ENTITIES');
+    for (const it of items) {
+      for (const p of it.polys) {
+        g(0, 'POLYLINE'); g(8, layerName(it.name)); g(66, 1); g(70, 1); g(10, 0); g(20, 0); g(30, 0);
+        for (const [x, y] of p) { g(0, 'VERTEX'); g(8, layerName(it.name)); g(10, (x - ox).toFixed(4)); g(20, (oyTop - y).toFixed(4)); g(30, 0); }
+        g(0, 'SEQEND'); g(8, layerName(it.name));
+      }
+    }
+    g(0, 'ENDSEC'); g(0, 'EOF');
+    return L.join('\r\n') + '\r\n';
+  }
+  const layerName = (n) => n.replace(/[^A-Za-z0-9_-]+/g, '_').toUpperCase().slice(0, 31) || 'TOOL';
+
+  // ---------------------------------------------------------------- whole pipeline on a still
+  /**
+   * settings: {heights:{4,5}, ppm, threshold|null, minAreaMm2, simplifyMm, clearanceMm,
+   *            tools:[{preset, thickness}] (per contour index; falls back to defaultTool)}
+   */
+  function processStill(cv, ClipperLib, rgba, geo, settings, detector) {
+    const t0 = Date.now();
+    const gray = new cv.Mat();
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    const det = detector || createDetector(cv);
+    const dets = det.detect(gray);
+    if (!detector) det.delete();
+    const sheet = solveSheet(cv, dets, geo);
+    if (!sheet.ok) { gray.delete(); return { ok: false, stage: 'markers', reason: sheet.reason, dets }; }
+    const blocks = solveBlocks(dets, sheet, geo, settings.heights);
+    const tilt = blocks.ok ? tiltDeg(sheet, blocks, rgba.cols, rgba.rows) : null;
+    gray.delete();
+    const ppm = settings.ppm || 8;
+    const top = warpTopDown(cv, rgba, sheet, geo, ppm);
+    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null });
+    if (settings.grabcutSeeds && settings.grabcutSeeds.length) {
+      const m = grabcutRefine(cv, top, seg.mask, settings.grabcutSeeds, ppm);
+      seg.mask.delete(); seg = { mask: m, threshold: seg.threshold };
+    }
+    const raw = traceContours(cv, seg.mask, ppm, settings.minAreaMm2 ?? 150);
+    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, raw };
+    res.tools = buildOutlines(ClipperLib, raw, blocks, settings);
+    res.ms = Date.now() - t0;
+    return res;
+  }
+
+  /** From raw traced contours to corrected, simplified, offset outlines. Cheap: rerun on any setting change. */
+  function buildOutlines(ClipperLib, raw, blocks, settings) {
+    const ppm = settings.ppm || 8;
+    return raw.map((c, i) => {
+      const tool = (settings.tools && settings.tools[i]) || settings.defaultTool || { preset: 'flat', thickness: 10 };
+      const sm = smoothClosed(c, Math.max(1, Math.round(0.4 * ppm)));
+      const corr = blocks && blocks.ok ? correctParallax(sm, blocks.C, blocks.D, tool.preset, tool.thickness) : sm;
+      const simp = simplifyClosed(corr, settings.simplifyMm ?? 0.3);
+      // + half a pixel: findContours returns the centres of the boundary pixels
+      const notches = (tool.notches || []).map(([x, y, d]) => [x, y, d / 2]);
+      const off = offsetPolys(ClipperLib, [simp], (settings.clearanceMm ?? 2) + 0.5 / ppm, notches);
+      return { name: tool.name || `tool_${i + 1}`, preset: tool.preset, thickness: tool.thickness, traced: corr, outline: simp, cut: off };
+    });
+  }
+
+  /**
+   * Fast checks on a live (reduced-size) frame. Returns {checks: {name: {ok, text}}, allOk, ...}.
+   * s: {heights, minSheetMarkers, maxTiltDeg, minDist, maxDist, minSharp}
+   */
+  function liveCheck(cv, rgba, geo, s, detector) {
+    const gray = new cv.Mat();
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    const dets = detector.detect(gray);
+    const nSheet = dets.filter((d) => geo.markers[String(d.id)]).length;
+    const nTotal = Object.keys(geo.markers).length;
+    const checks = {};
+    const sheet = solveSheet(cv, dets, geo);
+    checks.markers = { ok: sheet.ok && nSheet >= (s.minSheetMarkers ?? 4), text: `${nSheet}/${nTotal} sheet markers` };
+    let blocks = { ok: false };
+    if (sheet.ok) blocks = solveBlocks(dets, sheet, geo, s.heights);
+    const nb = blocks.n || 0;
+    checks.blocks = { ok: blocks.ok && nb >= Math.min(s.minBlocks ?? 2, geo.blocks.length) && (blocks.fitRmsMm ?? 9) < 1.5, text: `${nb}/${geo.blocks.length} blocks` + (blocks.ok && nb > 1 ? ` (fit ${blocks.fitRmsMm.toFixed(1)} mm)` : '') };
+    let tilt = null;
+    if (blocks.ok) {
+      tilt = tiltDeg(sheet, blocks, rgba.cols, rgba.rows);
+      checks.tilt = { ok: tilt <= (s.maxTiltDeg ?? 3.5), text: `tilt ${tilt.toFixed(1)}°` };
+      checks.distance = { ok: blocks.D >= (s.minDist ?? 500) && blocks.D <= (s.maxDist ?? 1200), text: `height ${(blocks.D / 1000).toFixed(2)} m` };
+    } else {
+      checks.tilt = { ok: false, text: 'tilt ?' };
+      checks.distance = { ok: false, text: 'height ?' };
+    }
+    // sharpness over the bounding box of the detected markers
+    let sharp = 0;
+    if (dets.length) {
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+      for (const d of dets) for (const [x, y] of d.c) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+      x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0));
+      x1 = Math.min(gray.cols, Math.ceil(x1)); y1 = Math.min(gray.rows, Math.ceil(y1));
+      if (x1 - x0 > 16 && y1 - y0 > 16) sharp = sharpness(cv, gray, new cv.Rect(x0, y0, x1 - x0, y1 - y0));
+    }
+    checks.sharp = { ok: sharp >= (s.minSharp ?? 150), text: `sharpness ${Math.round(sharp)}` };
+    // tool fully inside the work area
+    let tools = 0, touching = 0;
+    if (sheet.ok) {
+      const ppm = 2;
+      const top = warpTopDown(cv, rgba, sheet, geo, ppm);
+      const seg = segment(cv, top, geo, blocks.ok ? blocks : null, { ppm, threshold: null, closeMm: 2 });
+      const cs = traceContours(cv, seg.mask, ppm, s.minAreaMm2 ?? 150);
+      const w = geo.work_area, m = 1.5;
+      for (const c of cs) {
+        tools++;
+        if (c.some(([x, y]) => x < w.x0 + m || y < w.y0 + m || x > w.x1 - m || y > w.y1 - m)) touching++;
+      }
+      top.delete(); seg.mask.delete();
+    }
+    checks.inside = { ok: tools > 0 && touching === 0, text: tools === 0 ? 'no tool seen' : touching ? 'tool crosses frame edge' : `${tools} tool${tools > 1 ? 's' : ''} inside` };
+    gray.delete();
+    const allOk = Object.values(checks).every((c) => c.ok);
+    return { checks, allOk, dets, sheet, blocks, tilt, sharp };
+  }
+
+  return {
+    liveCheck,
+    applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
+    warpTopDown, segment, grabcutRefine, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
+  };
+});

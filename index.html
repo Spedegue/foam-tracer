@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111418">
+<title>Foam Tracer</title>
+<style>
+  :root { --bg:#111418; --panel:#1b2027; --line:#2c333d; --text:#e8ecf1; --dim:#9aa5b1; --ok:#2fbf71; --bad:#e5484d; --accent:#4c9aff; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  button, select, input { font:inherit; color:inherit; }
+  button { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.5; }
+  input, select { background:#0c0f13; border:1px solid var(--line); border-radius:8px; padding:7px 8px; }
+  input[type=number] { width:5.5em; }
+  header { display:flex; align-items:center; gap:10px; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0; flex:1; }
+  .screen { display:none; padding:16px; max-width:900px; margin:0 auto; }
+  .screen.active { display:block; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:8px 0; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin:12px 0; }
+  .card h2 { font-size:15px; margin:0 0 8px; }
+  .dim { color:var(--dim); font-size:13px; }
+  label { display:flex; gap:6px; align-items:center; }
+  #status { font-size:13px; color:var(--dim); }
+  /* scan */
+  #scan.active { position:fixed; inset:0; padding:0; max-width:none; background:#000; z-index:5; }
+  #video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  #checks { position:absolute; left:8px; right:8px; top:calc(8px + env(safe-area-inset-top)); display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { padding:5px 9px; border-radius:999px; font-size:13px; font-weight:600; background:rgba(229,72,77,.85); }
+  .chip.ok { background:rgba(47,191,113,.85); }
+  #scanbar { position:absolute; left:0; right:0; bottom:0; padding:12px 12px calc(12px + env(safe-area-inset-bottom)); display:flex; gap:10px; align-items:center; justify-content:center; background:linear-gradient(transparent, rgba(0,0,0,.7)); }
+  #hold { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font-size:22px; font-weight:700; text-shadow:0 2px 8px #000; display:none; }
+  /* review */
+  #reviewWrap { position:relative; background:#fff; border-radius:8px; overflow:hidden; touch-action:manipulation; }
+  #reviewCanvas { width:100%; display:block; }
+  .tool { display:grid; grid-template-columns: 1fr auto auto; gap:8px; align-items:center; padding:8px 0; border-top:1px solid var(--line); }
+  .tool:first-child { border-top:0; }
+  .swatch { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .seg button { border:0; border-radius:0; }
+  .seg button.on { background:var(--accent); color:#fff; }
+  .warn { color:#ffb224; }
+  .err { color:var(--bad); }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Foam Tracer</h1>
+  <span id="status">Loading OpenCV…</span>
+</header>
+
+<!-- ============================================================ HOME -->
+<section id="home" class="screen active">
+  <div class="row">
+    <button id="btnScan" class="primary" disabled>Scan</button>
+    <label class="dim" style="cursor:pointer"><input type="file" id="filePhoto" accept="image/*" capture="environment" hidden><span style="text-decoration:underline">Use a photo instead</span></label>
+  </div>
+  <p class="dim" id="captureNote"></p>
+
+  <div class="card">
+    <h2>Sheet and blocks</h2>
+    <div class="row">
+      <label>Sheet <select id="paper"><option>A4</option><option>A3</option></select></label>
+      <a id="sheetLink" href="#" class="dim">print sheet (PDF)</a>
+    </div>
+    <div class="row">
+      <label>Block 4 height <input type="number" id="h4" step="0.01"> mm</label>
+      <label>Block 5 height <input type="number" id="h5" step="0.01"> mm</label>
+    </div>
+    <div class="row">
+      <label>Block width <input type="number" id="blockW" step="1"> mm</label>
+      <label>Top markers <select id="topKind"><option value="printed">3D printed</option><option value="paper">Paper, glued</option></select></label>
+      <label>Blocks used <select id="minBlocks"><option value="2">2</option><option value="1">1</option></select></label>
+    </div>
+    <div class="row">
+      <label>150 mm bar measured <input type="number" id="barH" step="0.1"> mm</label>
+      <label>100 mm bar measured <input type="number" id="barV" step="0.1"> mm</label>
+    </div>
+    <p class="dim">Measure the blocks and both check bars once with calipers. The bars correct for a sheet that printed slightly off-size.</p>
+  </div>
+
+  <div class="card">
+    <h2>Defaults</h2>
+    <div class="row">
+      <label>Tool shape <select id="defPreset"><option value="flat">Flat / boxy</option><option value="rounded">Rounded</option><option value="none">No correction</option></select></label>
+      <label>Thickness <input type="number" id="defT" step="1"> mm</label>
+    </div>
+    <div class="row">
+      <label>Clearance <input type="number" id="clearance" step="0.5"> mm</label>
+      <label>Notch Ø <input type="number" id="notchD" step="1"> mm</label>
+    </div>
+    <details>
+      <summary class="dim">Capture checks</summary>
+      <div class="row">
+        <label>Max tilt <input type="number" id="maxTilt" step="0.5"> °</label>
+        <label>Height <input type="number" id="minDist" step="50"> – <input type="number" id="maxDist" step="50"> mm</label>
+      </div>
+      <div class="row">
+        <label>Min sharpness <input type="number" id="minSharp" step="10"></label>
+        <label>Hold <input type="number" id="holdMs" step="100"> ms</label>
+        <label>Min sheet markers <input type="number" id="minMarkers" step="1"></label>
+      </div>
+    </details>
+  </div>
+
+  <div class="card dim">
+    <b>Foam safety:</b> EVA and polyethylene foam laser-cut well with good extraction. Never laser polyurethane foam (it releases hydrogen cyanide) or anything containing PVC (chlorine gas).
+  </div>
+</section>
+
+<!-- ============================================================ SCAN -->
+<section id="scan" class="screen">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="checks"></div>
+  <div id="hold">Hold still…</div>
+  <div id="scanbar">
+    <button id="btnCancel">Cancel</button>
+    <label id="zoomWrap" style="display:none">Zoom <input type="range" id="zoom" min="1" max="4" step="0.1" value="1"></label>
+    <button id="btnShoot" class="primary">Capture now</button>
+  </div>
+</section>
+
+<!-- ============================================================ REVIEW -->
+<section id="review" class="screen">
+  <div class="row">
+    <button id="btnBack">← New scan</button>
+    <span id="reviewInfo" class="dim"></span>
+  </div>
+  <div class="row">
+    <span class="seg" id="tapMode">
+      <button data-mode="view" class="on">View</button>
+      <button data-mode="seed">Tap tool (GrabCut)</button>
+      <button data-mode="notch">Add notch</button>
+      <button data-mode="erase">Remove notch</button>
+    </span>
+    <label>Threshold <input type="range" id="thr" min="0" max="255"> <span id="thrVal" class="dim"></span></label>
+    <button id="btnAutoThr">Auto</button>
+  </div>
+  <div id="reviewWrap"><canvas id="reviewCanvas"></canvas></div>
+  <div class="card">
+    <h2>Tools</h2>
+    <div id="toolList"></div>
+  </div>
+  <div class="row">
+    <label>Clearance <input type="number" id="clearance2" step="0.5"> mm</label>
+    <button id="btnSVG" class="primary">Download SVG</button>
+    <button id="btnDXF">Download DXF</button>
+  </div>
+  <p id="qualityNote" class="dim"></p>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/clipper-lib@6.4.2/clipper.js"></script>
+<script src="tracer-core.js"></script>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const Core = window.TracerCore;
+const COLORS = ['#e5484d', '#4c9aff', '#2fbf71', '#f5a524', '#a855f7', '#14b8a6'];
+let cv = null, detector = null;
+const geos = {};
+
+// ------------------------------------------------------------------ settings
+const DEFAULTS = { paper: 'A4', h4: 50, h5: 50, barH: 150, barV: 100, defPreset: 'flat', defT: 10, clearance: 2, notchD: 28,
+  maxTilt: 3.5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4 };
+const NUM = new Set(['blockW', 'minBlocks', 'h4', 'h5', 'barH', 'barV', 'defT', 'clearance', 'notchD', 'maxTilt', 'minDist', 'maxDist', 'minSharp', 'holdMs', 'minMarkers']);
+let S = { ...DEFAULTS };
+try { Object.assign(S, JSON.parse(localStorage.getItem('foamTracer.settings') || '{}')); } catch (e) {}
+for (const k of Object.keys(DEFAULTS)) {
+  const el = $(k); if (!el) continue;
+  el.value = S[k];
+  el.addEventListener('change', () => { S[k] = NUM.has(k) ? parseFloat(el.value) : el.value; save(); if (k === 'paper') updateSheetLink(); });
+}
+function save() { try { localStorage.setItem('foamTracer.settings', JSON.stringify(S)); } catch (e) {} }
+function updateSheetLink() { $('sheetLink').href = `foam_tracer_sheet_${S.paper}.pdf`; }
+updateSheetLink();
+const geo = () => Core.scaledGeometry(geos[S.paper], S.barH, S.barV, { paperTops: S.topKind === 'paper', blockSize: S.blockW });
+const heights = () => ({ 4: S.h4, 5: S.h5 });
+const status = (t) => { $('status').textContent = t; };
+function show(id) { document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === id)); }
+
+// ------------------------------------------------------------------ OpenCV loading
+// opencv.js (~13 MB) is cached by the service worker after the first visit.
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+(async function boot() {
+  const [a4, a3] = await Promise.all(['A4', 'A3'].map((p) => fetch(`geometry_${p}.json`).then((r) => r.json())));
+  geos.A4 = a4; geos.A3 = a3;
+  await new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/@techstark/opencv-js@5.0.0-release.1/dist/opencv.js';
+    s.async = true; s.onload = res; s.onerror = () => rej(new Error('could not load OpenCV.js'));
+    document.head.appendChild(s);
+  });
+  let c = window.cv;
+  if (c instanceof Promise) c = await c;
+  else if (!c.Mat) await new Promise((r) => { c.onRuntimeInitialized = r; });
+  cv = c;
+  detector = Core.createDetector(cv);
+  status('Ready');
+  $('btnScan').disabled = false;
+})().catch((e) => status('Error: ' + e.message));
+
+const hasImageCapture = 'ImageCapture' in window;
+$('captureNote').textContent = hasImageCapture
+  ? 'This browser can take full-resolution stills automatically.'
+  : 'This browser has no ImageCapture (e.g. iOS Safari): auto-capture grabs the sharpest full-size video frame instead. For maximum resolution use "Use a photo instead".';
+
+// ------------------------------------------------------------------ live scan
+let stream = null, track = null, liveTimer = null, goodSince = 0, capturing = false;
+const work = document.createElement('canvas');
+
+$('btnScan').onclick = startScan;
+$('btnCancel').onclick = stopScan;
+$('btnShoot').onclick = () => capture(true);
+
+async function startScan() {
+  show('scan');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+      facingMode: { ideal: 'environment' }, width: { ideal: 4096 }, height: { ideal: 3072 }, frameRate: { ideal: 30 } } });
+  } catch (e) { alert('Camera not available: ' + e.message); show('home'); return; }
+  track = stream.getVideoTracks()[0];
+  const v = $('video'); v.srcObject = stream; await v.play();
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  if (caps.zoom) {
+    const z = $('zoom'); z.min = caps.zoom.min; z.max = Math.min(caps.zoom.max, 6); z.step = caps.zoom.step || 0.1;
+    z.value = Math.min(Math.max(2, caps.zoom.min), z.max);
+    $('zoomWrap').style.display = '';
+    const apply = () => track.applyConstraints({ advanced: [{ zoom: parseFloat(z.value) }] }).catch(() => {});
+    z.oninput = apply; apply();
+  }
+  if (caps.focusMode && caps.focusMode.includes('continuous')) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+  goodSince = 0; capturing = false;
+  liveLoop();
+}
+
+function stopScan() {
+  clearTimeout(liveTimer); liveTimer = null;
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null; track = null;
+  show('home');
+}
+
+function liveLoop() {
+  if (!stream) return;
+  const t0 = performance.now();
+  const v = $('video');
+  if (v.videoWidth && !capturing) {
+    const scale = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight));
+    work.width = Math.round(v.videoWidth * scale); work.height = Math.round(v.videoHeight * scale);
+    const ctx = work.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(v, 0, 0, work.width, work.height);
+    const img = cv.matFromImageData(ctx.getImageData(0, 0, work.width, work.height));
+    let r;
+    try {
+      r = Core.liveCheck(cv, img, geo(), { heights: heights(), minBlocks: S.minBlocks, minSheetMarkers: S.minMarkers, maxTiltDeg: S.maxTilt,
+        minDist: S.minDist, maxDist: S.maxDist, minSharp: S.minSharp }, detector);
+    } catch (e) { console.error(e); }
+    img.delete();
+    if (r) {
+      drawChecks(r);
+      drawOverlay(r, scale);
+      const now = performance.now();
+      if (r.allOk) { if (!goodSince) goodSince = now; } else goodSince = 0;
+      $('hold').style.display = goodSince ? 'block' : 'none';
+      if (goodSince && now - goodSince >= S.holdMs) { capture(false); return; }
+    }
+  }
+  liveTimer = setTimeout(liveLoop, Math.max(0, 120 - (performance.now() - t0)));
+}
+
+const CHECK_ORDER = ['markers', 'blocks', 'tilt', 'distance', 'inside', 'sharp'];
+function drawChecks(r) {
+  $('checks').innerHTML = CHECK_ORDER.map((k) => `<span class="chip ${r.checks[k].ok ? 'ok' : ''}">${r.checks[k].ok ? '✓' : '✕'} ${r.checks[k].text}</span>`).join('');
+}
+function drawOverlay(r, scale) {
+  const o = $('overlay'), v = $('video');
+  o.width = o.clientWidth * devicePixelRatio; o.height = o.clientHeight * devicePixelRatio;
+  const ctx = o.getContext('2d'); ctx.clearRect(0, 0, o.width, o.height);
+  // map frame px -> overlay px (object-fit: contain)
+  const k = Math.min(o.width / v.videoWidth, o.height / v.videoHeight);
+  const ox = (o.width - v.videoWidth * k) / 2, oy = (o.height - v.videoHeight * k) / 2;
+  const P = ([x, y]) => [ox + x / scale * k, oy + y / scale * k];
+  ctx.lineWidth = 3 * devicePixelRatio;
+  for (const d of r.dets) {
+    ctx.strokeStyle = (d.id === 4 || d.id === 5) ? '#4c9aff' : '#2fbf71';
+    ctx.beginPath(); d.c.forEach((p, i) => { const [x, y] = P(p); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.closePath(); ctx.stroke();
+  }
+  if (r.sheet.ok) {
+    const g = geo(), w = g.work_area, Hi = r.sheet.Hinv;
+    ctx.strokeStyle = r.checks.inside.ok ? '#2fbf71' : '#e5484d'; ctx.setLineDash([10, 8]);
+    ctx.beginPath();
+    [[w.x0, w.y0], [w.x1, w.y0], [w.x1, w.y1], [w.x0, w.y1]].forEach((q, i) => { const [x, y] = P(Core.applyH(Hi, q[0], q[1])); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+    if (r.blocks.ok) { // crosshair at the point below the lens
+      const [x, y] = P(Core.applyH(Hi, r.blocks.C[0], r.blocks.C[1]));
+      ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 12 * devicePixelRatio, 0, 7); ctx.stroke();
+    }
+  }
+}
+
+async function capture(manual) {
+  if (capturing) return; capturing = true;
+  $('hold').textContent = 'Capturing…'; $('hold').style.display = 'block';
+  let bitmap = null, how = '';
+  try {
+    if (hasImageCapture && track) {
+      try {
+        const ic = new ImageCapture(track);
+        let opts = {};
+        try { const pc = await ic.getPhotoCapabilities(); if (pc.imageWidth) opts = { imageWidth: pc.imageWidth.max, imageHeight: pc.imageHeight.max }; } catch (e) {}
+        const blob = await ic.takePhoto(opts);
+        bitmap = await createImageBitmap(blob);
+        how = 'takePhoto';
+      } catch (e) { console.warn('takePhoto failed, using video frame', e); }
+    }
+    if (!bitmap) {
+      const v = $('video');
+      bitmap = await createImageBitmap(v);
+      how = 'video frame';
+    }
+  } finally {
+    stopScan();
+    $('hold').textContent = 'Hold still…';
+  }
+  await processBitmap(bitmap, `${how} ${bitmap.width}×${bitmap.height}${manual ? ' (manual)' : ''}`);
+}
+
+$('filePhoto').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const bmp = await createImageBitmap(f); // honours EXIF orientation
+  e.target.value = '';
+  await processBitmap(bmp, `photo ${bmp.width}×${bmp.height}`);
+};
+
+// ------------------------------------------------------------------ processing + review
+let R = null;            // result of processStill
+let toolSettings = [];   // per contour: {name, preset, thickness, notches: [[x,y,d]]}
+let seeds = [];          // GrabCut taps (sheet mm)
+let srcMat = null;
+
+async function processBitmap(bmp, label) {
+  if (!cv) return;
+  status('Processing…');
+  show('review');
+  await new Promise((r) => setTimeout(r, 30));
+  const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
+  if (srcMat) srcMat.delete();
+  srcMat = cv.matFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+  seeds = []; toolSettings = [];
+  runPipeline(null, label);
+}
+
+function runPipeline(threshold, label) {
+  if (R) { R.top && R.top.delete(); R.mask && R.mask.delete(); }
+  const t0 = performance.now();
+  R = Core.processStill(cv, ClipperLib, srcMat, geo(), { heights: heights(), ppm: 8, threshold, grabcutSeeds: seeds, minAreaMm2: 150 }, detector);
+  if (!R.ok) { $('reviewInfo').innerHTML = `<span class="err">Could not read the sheet: ${R.reason}.</span>`; status('Ready'); drawReviewEmpty(); return; }
+  if (label) R.label = label; else R.label = (R.label || '');
+  // keep per-tool settings when re-thresholding (match by order)
+  toolSettings = R.raw.map((_, i) => toolSettings[i] || { name: `tool_${i + 1}`, preset: S.defPreset, thickness: S.defT, notches: [] });
+  $('thr').value = R.threshold; $('thrVal').textContent = R.threshold;
+  $('clearance2').value = S.clearance;
+  rebuild();
+  const q = [];
+  q.push(`${R.dets.length} markers, sheet fit ${R.sheet.rmsMm.toFixed(2)} mm, ${R.sheet.pxPerMm.toFixed(1)} px/mm`);
+  if (R.blocks.ok) q.push(`camera ${(R.blocks.D / 1000).toFixed(2)} m up, tilt ${R.tilt.toFixed(1)}°, block fit ${R.blocks.fitRmsMm.toFixed(2)} mm`);
+  else q.push('<span class="warn">reference blocks not found: no height correction</span>');
+  if (R.sheet.pxPerMm < 3) q.push('<span class="warn">low resolution: zoom in or move closer</span>');
+  if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check they sit on their footprints and the heights are right</span>');
+  $('qualityNote').innerHTML = q.join(' · ');
+  $('reviewInfo').textContent = `${R.label} · ${Math.round(performance.now() - t0)} ms`;
+  status('Ready');
+}
+
+function rebuild() {
+  R.tools = Core.buildOutlines(ClipperLib, R.raw, R.blocks, { ppm: R.ppm, clearanceMm: S.clearance, simplifyMm: 0.3, tools: toolSettings });
+  renderToolList(); drawReview();
+}
+
+function renderToolList() {
+  $('toolList').innerHTML = '';
+  toolSettings.forEach((t, i) => {
+    const row = document.createElement('div'); row.className = 'tool';
+    const bb = bboxOf(R.tools[i].outline);
+    row.innerHTML = `<div><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span><input value="${t.name}" data-k="name" style="width:9em"> <span class="dim">${(bb.x1 - bb.x0).toFixed(1)} × ${(bb.y1 - bb.y0).toFixed(1)} mm</span></div>
+      <select data-k="preset"><option value="flat">Flat/boxy</option><option value="rounded">Rounded</option><option value="none">No corr.</option></select>
+      <label><input type="number" data-k="thickness" step="1" value="${t.thickness}"> mm</label>`;
+    row.querySelector('select').value = t.preset;
+    row.querySelectorAll('[data-k]').forEach((el) => el.addEventListener('change', () => {
+      const k = el.dataset.k; t[k] = k === 'thickness' ? parseFloat(el.value) : el.value; rebuild();
+    }));
+    $('toolList').appendChild(row);
+  });
+  if (!toolSettings.length) $('toolList').innerHTML = '<p class="dim">No tool found. Try the threshold slider, or tap the tool in "Tap tool" mode.</p>';
+}
+const bboxOf = (p) => p.reduce((b, [x, y]) => ({ x0: Math.min(b.x0, x), y0: Math.min(b.y0, y), x1: Math.max(b.x1, x), y1: Math.max(b.y1, y) }), { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 });
+
+let view = null; // {x0, y0, k} mm -> canvas px
+function drawReview() {
+  const cvs = $('reviewCanvas');
+  const g = geo(), w = g.work_area, pad = 6;
+  const x0 = w.x0 - pad, y0 = w.y0 - pad, W = w.x1 - w.x0 + 2 * pad, H = w.y1 - w.y0 + 2 * pad;
+  const px = Math.min(1600, $('reviewWrap').clientWidth * devicePixelRatio);
+  const k = px / W;
+  cvs.width = Math.round(W * k); cvs.height = Math.round(H * k);
+  view = { x0, y0, k };
+  // top-down image crop
+  const tmp = document.createElement('canvas');
+  cv.imshow(tmp, R.top);
+  const ctx = cvs.getContext('2d');
+  ctx.drawImage(tmp, x0 * R.ppm, y0 * R.ppm, W * R.ppm, H * R.ppm, 0, 0, cvs.width, cvs.height);
+  // mask tint
+  const P = ([x, y]) => [(x - x0) * k, (y - y0) * k];
+  const path = (p) => { ctx.beginPath(); p.forEach((q, i) => { const [a, b] = P(q); i ? ctx.lineTo(a, b) : ctx.moveTo(a, b); }); ctx.closePath(); };
+  R.tools.forEach((t, i) => {
+    const col = COLORS[i % COLORS.length];
+    ctx.globalAlpha = 0.18; ctx.fillStyle = col; path(t.outline); ctx.fill(); ctx.globalAlpha = 1;
+    ctx.setLineDash([4, 4]); ctx.lineWidth = 1.2; ctx.strokeStyle = col; path(t.outline); ctx.stroke(); ctx.setLineDash([]);
+    ctx.lineWidth = 2.2; for (const c of t.cut) { path(c); ctx.stroke(); }
+    ctx.fillStyle = col; ctx.font = `${Math.round(13 * devicePixelRatio)}px system-ui`;
+    const bb = bboxOf(t.outline); const [lx, ly] = P([bb.x0, bb.y0 - 2]); ctx.fillText(toolSettings[i].name, lx, ly);
+  });
+  ctx.fillStyle = '#ff00aa';
+  for (const [x, y] of seeds) { const [a, b] = P([x, y]); ctx.beginPath(); ctx.arc(a, b, 5 * devicePixelRatio, 0, 7); ctx.fill(); }
+  if (R.blocks.ok) { const [a, b] = P(R.blocks.C); ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(a, b, 6, 0, 7); ctx.moveTo(a - 10, b); ctx.lineTo(a + 10, b); ctx.moveTo(a, b - 10); ctx.lineTo(a, b + 10); ctx.stroke(); }
+}
+function drawReviewEmpty() { const c = $('reviewCanvas'); c.width = 10; c.height = 10; $('toolList').innerHTML = ''; }
+
+let tapMode = 'view';
+document.querySelectorAll('#tapMode button').forEach((b) => b.onclick = () => {
+  tapMode = b.dataset.mode;
+  document.querySelectorAll('#tapMode button').forEach((x) => x.classList.toggle('on', x === b));
+});
+$('reviewCanvas').addEventListener('click', (e) => {
+  if (!R || !R.ok || !view) return;
+  const r = e.target.getBoundingClientRect();
+  const sx = e.target.width / r.width;
+  const mm = [view.x0 + (e.clientX - r.left) * sx / view.k, view.y0 + (e.clientY - r.top) * sx / view.k];
+  if (tapMode === 'seed') { seeds.push(mm); runPipeline(parseInt($('thr').value, 10)); }
+  else if (tapMode === 'notch') addNotch(mm);
+  else if (tapMode === 'erase') removeNotch(mm);
+});
+function nearestTool(mm) {
+  let best = { i: -1, d: 1e9, p: null };
+  R.tools.forEach((t, i) => t.outline.forEach((p) => { const d = Math.hypot(p[0] - mm[0], p[1] - mm[1]); if (d < best.d) best = { i, d, p }; }));
+  return best;
+}
+function addNotch(mm) {
+  const n = nearestTool(mm); if (n.i < 0 || n.d > 30) return;
+  toolSettings[n.i].notches.push([n.p[0], n.p[1], S.notchD]); rebuild();
+}
+function removeNotch(mm) {
+  for (const t of toolSettings) {
+    const j = t.notches.findIndex(([x, y, d]) => Math.hypot(x - mm[0], y - mm[1]) < d / 2 + 3);
+    if (j >= 0) { t.notches.splice(j, 1); rebuild(); return; }
+  }
+}
+$('thr').oninput = () => { $('thrVal').textContent = $('thr').value; };
+$('thr').onchange = () => runPipeline(parseInt($('thr').value, 10));
+$('btnAutoThr').onclick = () => { seeds = []; runPipeline(null); };
+$('clearance2').onchange = () => { S.clearance = parseFloat($('clearance2').value); $('clearance').value = S.clearance; save(); rebuild(); };
+$('btnBack').onclick = () => show('home');
+
+function exportItems() { return R.tools.map((t, i) => ({ name: toolSettings[i].name, polys: t.cut })); }
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+$('btnSVG').onclick = () => R && R.tools.length && download(`foam-insert-${stamp()}.svg`, Core.toSVG(exportItems()), 'image/svg+xml');
+$('btnDXF').onclick = () => R && R.tools.length && download(`foam-insert-${stamp()}.dxf`, Core.toDXF(exportItems()), 'application/dxf');
+window.addEventListener('resize', () => { if (R && R.ok && $('review').classList.contains('active')) drawReview(); });
+</script>
+</body>
+</html>

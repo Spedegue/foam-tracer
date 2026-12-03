@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Render synthetic test photos: sheet + reference blocks + tools, seen by a pinhole camera.
+
+Usage: python synth.py <geometry.json> <sheet_10ppm.png> <outdir> [scenario ...]
+
+World frame: sheet mm (x right, y down on the paper), Z up from the paper.
+Each scenario writes <name>.jpg and <name>.truth.json (camera + the true top-down outline of
+each tool, which is what the foam pocket should follow).
+"""
+import json
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+IMG_W, IMG_H = 4000, 3000
+HFOV = 66.0  # typical phone main camera, landscape
+
+
+def rot(axis, deg):
+    a = np.radians(deg)
+    c, s = np.cos(a), np.sin(a)
+    if axis == "x":
+        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+    if axis == "y":
+        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+class Cam:
+    def __init__(self, pos, tilt_x=0.0, tilt_y=0.0, yaw=90.0, zoom=1.0):
+        f = zoom * (IMG_W / 2) / np.tan(np.radians(HFOV / 2))
+        self.K = np.array([[f, 0, IMG_W / 2], [0, f, IMG_H / 2], [0, 0, 1]])
+        # World (sheet x right, y down, Z up) is left-handed, so the straight-down camera is
+        # camera x = world +X, y = world +Y, z (forward) = world -Z.
+        R0 = np.array([[1, 0, 0], [0, 1, 0], [0, 0, -1]], float)
+        self.R = rot("x", tilt_x) @ rot("y", tilt_y) @ rot("z", yaw) @ R0
+        self.pos = np.asarray(pos, float)
+        self.t = -self.R @ self.pos
+
+    def project(self, P):
+        P = np.atleast_2d(P)
+        Xc = (self.R @ P.T).T + self.t
+        uv = (self.K @ Xc.T).T
+        return uv[:, :2] / uv[:, 2:3]
+
+    def plane_h(self, z):
+        """Homography mapping plane-Z=z (x,y in mm) to image px."""
+        M = self.K @ np.column_stack([self.R[:, 0], self.R[:, 1], self.R[:, 2] * z + self.t])
+        return M / M[2, 2]
+
+
+def marker_img(mid, size_px):
+    d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    return cv2.aruco.generateImageMarker(d, mid, size_px)
+
+
+def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0):
+    rng = np.random.default_rng(seed)
+    img = np.full((IMG_H, IMG_W), 95, np.uint8)  # table
+    sheet = cv2.imread(str(sheet_png), cv2.IMREAD_GRAYSCALE)
+    ppm = sheet.shape[1] / geo["width_mm"]
+    S = np.diag([1 / ppm, 1 / ppm, 1])
+    Hs = cam.plane_h(0) @ S
+    warped = cv2.warpPerspective(sheet, Hs, (IMG_W, IMG_H), flags=cv2.INTER_AREA, borderValue=0)
+    mask = cv2.warpPerspective(np.full_like(sheet, 255), Hs, (IMG_W, IMG_H), flags=cv2.INTER_NEAREST)
+    img[mask > 0] = warped[mask > 0]
+
+    def fill(poly3d, val):
+        uv = cam.project(poly3d)
+        cv2.fillPoly(img, [np.round(uv * 16).astype(np.int32)], int(val), lineType=cv2.LINE_8, shift=4)
+
+    # tools: stack of horizontal slices (union of projections = silhouette)
+    for tool in tools:
+        for z, poly in tool_slices(tool):
+            P = np.column_stack([poly, np.full(len(poly), z)])
+            fill(P, tool.get("gray", 40))
+
+    # blocks
+    block_offsets = block_offsets or {}
+    for bl in geo["blocks"]:
+        h = block_heights[bl["id"]]
+        cx, cy = np.add(bl["base_center"], block_offsets.get(bl["id"], (0, 0)))
+        b = bl["base_size"]
+        sq = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * b / 2 + [cx, cy]
+        for i in range(4):  # side walls (dark filament)
+            a, c = sq[i], sq[(i + 1) % 4]
+            fill(np.array([[*a, 0], [*c, 0], [*c, h], [*a, h]]), 35 + 10 * i)
+        # top face: white square with marker
+        s = bl["top_marker_size"]
+        ppx = 20
+        top = np.full((int(b * ppx), int(b * ppx)), 245, np.uint8)
+        m = marker_img(bl["id"], int(s * ppx))
+        o = int((b - s) / 2 * ppx)
+        top[o:o + m.shape[0], o:o + m.shape[1]] = m
+        Ht = cam.plane_h(h) @ np.array([[1 / ppx, 0, cx - b / 2], [0, 1 / ppx, cy - b / 2], [0, 0, 1]])
+        tw = cv2.warpPerspective(top, Ht, (IMG_W, IMG_H), flags=cv2.INTER_AREA)
+        tm = cv2.warpPerspective(np.full_like(top, 255), Ht, (IMG_W, IMG_H), flags=cv2.INTER_NEAREST)
+        img[tm > 0] = tw[tm > 0]
+
+    img = cv2.GaussianBlur(img, (0, 0), 1.2)
+    img = np.clip(img + rng.normal(0, 3, img.shape), 0, 255).astype(np.uint8)
+    return img
+
+
+def tool_slices(tool, dz=0.25):
+    """Yield (z, polygon_mm) slices for the tool.
+
+    kind 'prism': outline extruded to thickness T (flat tools, spanners).
+    kind 'rod': a horizontal cylinder of diameter T from p0 to p1 (screwdriver handle).
+    """
+    T = tool["thickness"]
+    if tool["kind"] == "prism":
+        poly = np.asarray(tool["outline"], float)
+        for z in np.arange(0, T + 1e-6, dz):
+            yield z, poly
+    elif tool["kind"] == "rod":
+        p0, p1 = np.asarray(tool["p0"], float), np.asarray(tool["p1"], float)
+        d = (p1 - p0) / np.linalg.norm(p1 - p0)
+        n = np.array([-d[1], d[0]])
+        R = T / 2
+        for z in np.arange(0, T + 1e-6, dz):
+            w = np.sqrt(max(R * R - (z - R) ** 2, 0))
+            yield z, np.array([p0 + n * w, p1 + n * w, p1 - n * w, p0 - n * w])
+
+
+def true_outline(tool):
+    if tool["kind"] == "prism":
+        return np.asarray(tool["outline"], float)
+    p0, p1 = np.asarray(tool["p0"], float), np.asarray(tool["p1"], float)
+    d = (p1 - p0) / np.linalg.norm(p1 - p0)
+    n = np.array([-d[1], d[0]]) * tool["thickness"] / 2
+    return np.array([p0 + n, p1 + n, p1 - n, p0 - n])
+
+
+def spanner(cx, cy, L=150, w=18, head=34, ang=0.0):
+    """A crude flat spanner outline (mm), long axis along x before rotation."""
+    pts = []
+    for a in np.linspace(np.pi / 2, 3 * np.pi / 2, 24):  # left round head
+        pts.append((-L / 2 + head / 2 * np.cos(a) + head / 2, head / 2 * np.sin(a)))
+    pts += [(-L / 2 + head / 2, -w / 2), (L / 2 - head / 2, -w / 2)]
+    for a in np.linspace(-np.pi / 2, np.pi / 2, 24):  # right round head
+        pts.append((L / 2 - head / 2 + head / 2 * np.cos(a), head / 2 * np.sin(a)))
+    pts += [(L / 2 - head / 2, w / 2), (-L / 2 + head / 2, w / 2)]
+    pts = np.array(pts)
+    c, s = np.cos(np.radians(ang)), np.sin(np.radians(ang))
+    return (pts @ np.array([[c, s], [-s, c]])) + [cx, cy]
+
+
+def scenarios(geo):
+    w = geo["work_area"]
+    mx, my = (w["x0"] + w["x1"]) / 2, (w["y0"] + w["y1"]) / 2
+    H = {4: 50.0, 5: 50.0}
+    yield "straight_1m", Cam([mx, my, 1000], yaw=90), [
+        dict(kind="prism", thickness=8, outline=spanner(mx - 20, my - 30, ang=80).tolist()),
+        dict(kind="rod", thickness=30, p0=[mx + 35, my - 60], p1=[mx + 35, my + 50]),
+    ], H, {}
+    yield "offset_tilt_0p7m", Cam([mx + 60, my - 40, 700], tilt_x=2.5, tilt_y=-1.5, yaw=92, zoom=1.0), [
+        dict(kind="prism", thickness=12, outline=spanner(mx - 10, my + 10, L=170, ang=70).tolist()),
+    ], H, {}
+    yield "close_0p45m_thick", Cam([mx - 30, my + 20, 450], yaw=88), [
+        dict(kind="rod", thickness=40, p0=[mx - 20, my - 80], p1=[mx + 10, my + 70]),
+    ], H, {}
+    yield "block_misplaced_1mm", Cam([mx + 20, my, 900], yaw=90), [
+        dict(kind="prism", thickness=10, outline=spanner(mx, my, L=160, ang=95).tolist()),
+    ], H, {4: (1.0, 0.0)}
+
+
+def main():
+    geo_path, sheet_png, out = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+    only = set(sys.argv[4:])
+    out.mkdir(parents=True, exist_ok=True)
+    geo = json.loads(Path(geo_path).read_text())
+    for name, cam, tools, heights, offs in scenarios(geo):
+        if only and name not in only:
+            continue
+        img = render(geo, sheet_png, cam, tools, heights, offs)
+        cv2.imwrite(str(out / f"{name}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        truth = dict(
+            camera_pos=cam.pos.tolist(),
+            block_heights=heights,
+            tools=[dict(kind=t["kind"], thickness=t["thickness"],
+                        preset="flat" if t["kind"] == "prism" else "rounded",
+                        outline=true_outline(t).tolist()) for t in tools],
+        )
+        (out / f"{name}.truth.json").write_text(json.dumps(truth))
+        print("wrote", name)
+
+
+if __name__ == "__main__":
+    main()
