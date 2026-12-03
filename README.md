@@ -33,7 +33,8 @@ Hosted on GitHub Pages from the repo root (HTTPS is needed for the camera).
 2. Each block's top marker, mapped through that homography, is an exact scaled copy of its true
    top about C (the point below the lens): `q = C + s(P − C)`, `s = D/(D−h)`. This holds for **any**
    camera tilt, because it is just central projection from the lens onto the paper.
-   C and D are solved jointly from both blocks' centroids (4 equations) plus their apparent sizes,
+   Either block can sit on either footprint: each detected block is matched to the nearest footprint, and its
+   measured height is looked up by its own ID (engraved on its sides). C and D are solved jointly from both blocks' centroids (4 equations) plus their apparent sizes,
    by Gauss–Newton. The fit residual flags a block that is off its footprint or has a wrong height.
 3. Tilt = `atan(|H(image centre) − C| / D)` — no lens calibration needed.
 4. Warp to top-down at 8 px/mm, mask outside the work area and the blocks' shadows, threshold at

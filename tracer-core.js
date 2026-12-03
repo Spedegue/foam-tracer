@@ -119,17 +119,27 @@
    */
   function solveBlocks(dets, sheet, geo, heights) {
     const obs = [];
-    for (const b of geo.blocks) {
-      const d = dets.find((q) => q.id === b.id);
-      const h = heights[b.id] ?? b.nominal_height;
-      if (!d) continue;
+    // Either block may sit on either footprint: each detected block marker is matched to the
+    // footprint nearest its (slightly magnified) projected centre. Heights stay keyed by the
+    // block's own ID, so each physical block keeps its measured height wherever it is placed.
+    const blockIds = new Set(geo.blocks.map((b) => b.id));
+    const used = new Set();
+    for (const d of dets) {
+      if (!blockIds.has(d.id) || obs.some((o) => o.id === d.id)) continue;
       const q = d.c.map(([x, y]) => applyH(sheet.H, x, y));
       const qc = [q.reduce((s, p) => s + p[0], 0) / 4, q.reduce((s, p) => s + p[1], 0) / 4];
+      let fp = -1, best = Infinity;
+      geo.blocks.forEach((b, i) => { const dd = hypot(qc[0] - b.base_center[0], qc[1] - b.base_center[1]); if (dd < best) { best = dd; fp = i; } });
+      const b = geo.blocks[fp];
+      if (used.has(fp)) return { ok: false, n: obs.length, obs, reason: 'both blocks are on the same footprint' };
+      if (best > 45) return { ok: false, n: obs.length, obs, reason: 'a block is not on a footprint' };
+      used.add(fp);
+      const h = heights[d.id] ?? b.nominal_height;
       const sSize = Math.sqrt(Math.abs(polyArea(q))) / b.top_marker_size;
       const p = b.base_center;
       const Dsz = sSize * h / (sSize - 1);
       const Csz = [(qc[0] - sSize * p[0]) / (1 - sSize), (qc[1] - sSize * p[1]) / (1 - sSize)];
-      obs.push({ id: b.id, h, p, qc, q, sSize, Dsz, Csz });
+      obs.push({ id: d.id, fp, h, p, qc, q, sSize, Dsz, Csz });
     }
     if (!obs.length) return { ok: false, n: 0, reason: 'no reference block seen' };
     if (obs.some((o) => !(o.sSize > 1.0005))) return { ok: false, n: obs.length, obs, reason: 'block marker not magnified (height wrong?)' };
@@ -214,8 +224,8 @@
   /** Region (sheet mm polygon) hidden by each raised block: hull of its base and its projected top. */
   function blockShadowPolys(geo, blocks, marginMm = 3) {
     const out = [];
-    for (const b of geo.blocks) {
-      const h = (blocks.obs.find((o) => o.id === b.id) || {}).h ?? b.nominal_height;
+    for (const [i, b] of geo.blocks.entries()) {
+      const h = (blocks.obs.find((o) => o.fp === i) || {}).h ?? b.nominal_height;
       const s = blocks.D / (blocks.D - h);
       const half = b.base_size / 2 + marginMm;
       const [cx, cy] = b.base_center;

@@ -56,7 +56,7 @@ def marker_img(mid, size_px):
     return cv2.aruco.generateImageMarker(d, mid, size_px)
 
 
-def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0):
+def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0, swap=False):
     rng = np.random.default_rng(seed)
     img = np.full((IMG_H, IMG_W), 95, np.uint8)  # table
     sheet = cv2.imread(str(sheet_png), cv2.IMREAD_GRAYSCALE)
@@ -79,8 +79,10 @@ def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0
 
     # blocks
     block_offsets = block_offsets or {}
-    for bl in geo["blocks"]:
-        h = block_heights[bl["id"]]
+    ids = [b["id"] for b in geo["blocks"]]
+    for k, bl in enumerate(geo["blocks"]):
+        mid = ids[::-1][k] if swap else bl["id"]  # swap: each block sits on the other's footprint
+        h = block_heights[mid]
         cx, cy = np.add(bl["base_center"], block_offsets.get(bl["id"], (0, 0)))
         b = bl["base_size"]
         sq = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * b / 2 + [cx, cy]
@@ -91,7 +93,7 @@ def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0
         s = bl["top_marker_size"]
         ppx = 20
         top = np.full((int(b * ppx), int(b * ppx)), 245, np.uint8)
-        m = marker_img(bl["id"], int(s * ppx))
+        m = marker_img(mid, int(s * ppx))
         o = int((b - s) / 2 * ppx)
         top[o:o + m.shape[0], o:o + m.shape[1]] = m
         Ht = cam.plane_h(h) @ np.array([[1 / ppx, 0, cx - b / 2], [0, 1 / ppx, cy - b / 2], [0, 0, 1]])
@@ -165,6 +167,9 @@ def scenarios(geo):
     yield "block_misplaced_1mm", Cam([mx + 20, my, 900], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx, my, L=160, ang=95).tolist()),
     ], H, {4: (1.0, 0.0)}
+    yield "blocks_swapped", Cam([mx + 20, my - 10, 800], yaw=90), [
+        dict(kind="prism", thickness=10, outline=spanner(mx, my, L=160, ang=95).tolist()),
+    ], {4: 50.0, 5: 47.0}, {}, True
 
 
 def main():
@@ -172,10 +177,10 @@ def main():
     only = set(sys.argv[4:])
     out.mkdir(parents=True, exist_ok=True)
     geo = json.loads(Path(geo_path).read_text())
-    for name, cam, tools, heights, offs in scenarios(geo):
+    for name, cam, tools, heights, offs, *rest in scenarios(geo):
         if only and name not in only:
             continue
-        img = render(geo, sheet_png, cam, tools, heights, offs)
+        img = render(geo, sheet_png, cam, tools, heights, offs, swap=bool(rest and rest[0]))
         cv2.imwrite(str(out / f"{name}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
         truth = dict(
             camera_pos=cam.pos.tolist(),

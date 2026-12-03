@@ -60,9 +60,31 @@ def to_trimesh(man):
     return trimesh.Trimesh(vertices=np.asarray(mesh.vert_properties)[:, :3], faces=np.asarray(mesh.tri_verts))
 
 
+SEGMENTS = {4: "bcfg", 5: "acdfg"}
+DIGIT_W, DIGIT_H, STROKE, ENGRAVE = 10.0, 18.0, 2.4, 0.8
+
+
+def digit_cut(mid, h):
+    """Seven-segment ID number engraved 0.8 mm into the front and back faces, so the blocks
+    can be told apart by eye. (The app works with either block on either footprint.)"""
+    W, H, t = DIGIT_W, DIGIT_H, STROKE
+    seg = {"a": (0, H - t, W, H), "d": (0, 0, W, t), "g": (0, H / 2 - t / 2, W, H / 2 + t / 2),
+           "f": (0, H / 2, t, H), "e": (0, 0, t, H / 2), "b": (W - t, H / 2, W, H), "c": (W - t, 0, W, H / 2)}
+    z0 = (h - RELIEF) / 2 - H / 2
+    cut = None
+    for k in SEGMENTS[mid]:
+        u0, v0, u1, v1 = seg[k]
+        front = m3d.Manifold.cube([u1 - u0, ENGRAVE + 1, v1 - v0]).translate([BASE / 2 - W / 2 + u0, -1, z0 + v0])
+        # back face is read from behind, so mirror u
+        back = m3d.Manifold.cube([u1 - u0, ENGRAVE + 1, v1 - v0]).translate([BASE / 2 + W / 2 - u1, BASE - ENGRAVE, z0 + v0])
+        for c in (front, back):
+            cut = c if cut is None else cut + c
+    return cut
+
+
 def parts(mid, h):
     """(black body, white top) for a two-part / two-colour print."""
-    body = m3d.Manifold.extrude(square(0, 0, BASE, BASE), h - RELIEF)
+    body = m3d.Manifold.extrude(square(0, 0, BASE, BASE), h - RELIEF) - digit_cut(mid, h)
     white2d = square(0, 0, BASE, BASE) - black_region(mid)
     top = m3d.Manifold.extrude(white2d, RELIEF).translate([0, 0, h - RELIEF])
     return to_trimesh(body), to_trimesh(top)
@@ -71,6 +93,8 @@ def parts(mid, h):
 def block(mid, h, relief=True):
     """Single-part block: the black cells are 0.6 mm recesses in the top (colour change at h - 0.6)."""
     solid = m3d.Manifold.extrude(square(0, 0, BASE, BASE), h)
+    if mid in SEGMENTS:
+        solid = solid - digit_cut(mid, h)
     if relief:
         solid = solid - m3d.Manifold.extrude(black_region(mid), RELIEF + 1).translate([0, 0, h - RELIEF])
     return to_trimesh(solid)
@@ -84,7 +108,13 @@ def main():
         t = block(mid, h)
         assert t.is_watertight, "mesh not watertight"
         t.export(out / f"ref_block_{mid}_{h:.0f}mm_twocolour.stl")
-    block(4, h, relief=False).export(out / f"ref_block_plain_{h:.0f}mm.stl")
+    block(0, h, relief=False).export(out / f"ref_block_plain_{h:.0f}mm.stl")
+    (out / "two_part").mkdir(exist_ok=True)
+    for mid in (4, 5):
+        body, top = parts(mid, h)
+        assert body.is_watertight and top.is_watertight
+        body.export(out / "two_part" / f"ref_block_{mid}_black_body.stl")
+        top.export(out / "two_part" / f"ref_block_{mid}_white_top.stl")
     print(f"wrote blocks, height {h} mm, colour change at Z = {h - RELIEF:.2f} mm")
 
 

@@ -137,7 +137,8 @@ def make_pdf(paper, L, path):
         c.line(cx * mm, Y(cy - 4), cx * mm, Y(cy + 4))
         c.setFont("Helvetica", 6)
         c.setFillGray(0.35)
-        c.drawCentredString(cx * mm, Y(cy + 9), f"block {bl['id']}")
+        c.drawCentredString(cx * mm, Y(cy + 9), "reference block")
+        c.drawCentredString(cx * mm, Y(cy + 12), "(either one)")
 
     # check bars
     hb, vb = L["hbar"], L["vbar"]

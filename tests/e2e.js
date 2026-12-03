@@ -8,8 +8,8 @@ const path = require('path');
   page.on('pageerror', e => console.log('pageerror', e.message));
   await page.route('https://cdn.jsdelivr.net/**', route => {
     const u = route.request().url();
-    const f = u.includes('opencv') ? '../node_modules/@techstark/opencv-js/dist/opencv.js' : '../node_modules/clipper-lib/clipper.js';
-    route.fulfill({ path: path.resolve(f), contentType: 'application/javascript' });
+    const f = path.join(__dirname, '..', 'node_modules', u.includes('opencv') ? '@techstark/opencv-js/dist/opencv.js' : 'clipper-lib/clipper.js');
+    route.fulfill({ path: f, contentType: 'application/javascript' });
   });
   await page.goto('http://localhost:8765/index.html');
   await page.waitForFunction(() => document.getElementById('status').textContent === 'Ready', null, { timeout: 120000 });
