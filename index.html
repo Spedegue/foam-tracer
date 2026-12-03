@@ -151,6 +151,7 @@
     <label>Clearance <input type="number" id="clearance2" step="0.5"> mm</label>
     <button id="btnSVG" class="primary">Download SVG</button>
     <button id="btnDXF">Download DXF</button>
+    <button id="btnPhoto">Save original photo</button>
   </div>
   <p id="qualityNote" class="dim"></p>
 </section>
@@ -349,6 +350,7 @@ let R = null;            // result of processStill
 let toolSettings = [];   // per contour: {name, preset, thickness, notches: [[x,y,d]]}
 let seeds = [];          // GrabCut taps (sheet mm)
 let srcMat = null;
+let lastPhotoCanvas = null; // the captured still, so it can be saved for debugging / re-processing
 
 async function processBitmap(bmp, label) {
   if (!cv) return;
@@ -357,6 +359,7 @@ async function processBitmap(bmp, label) {
   await new Promise((r) => setTimeout(r, 30));
   const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
   const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
+  lastPhotoCanvas = c;
   if (srcMat) srcMat.delete();
   srcMat = cv.matFromImageData(ctx.getImageData(0, 0, c.width, c.height));
   seeds = []; toolSettings = [];
@@ -485,6 +488,10 @@ function download(name, text, type) {
 const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
 $('btnSVG').onclick = () => R && R.tools.length && download(`foam-insert-${stamp()}.svg`, Core.toSVG(exportItems()), 'image/svg+xml');
 $('btnDXF').onclick = () => R && R.tools.length && download(`foam-insert-${stamp()}.dxf`, Core.toDXF(exportItems()), 'application/dxf');
+$('btnPhoto').onclick = () => lastPhotoCanvas && lastPhotoCanvas.toBlob((b) => {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = `foam-scan-${stamp()}.jpg`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}, 'image/jpeg', 0.95);
 window.addEventListener('resize', () => { if (R && R.ok && $('review').classList.contains('active')) drawReview(); });
 </script>
 </body>
