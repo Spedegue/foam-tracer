@@ -33,6 +33,9 @@
   #checks { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; }
   .chip { padding:4px 8px; border-radius:999px; font-size:12px; font-weight:600; background:rgba(229,72,77,.55); }
   .chip.ok { background:rgba(47,191,113,.45); }
+  .chip.adv { background:rgba(255,178,36,.55); color:#000; }
+  #guide.tip { font-size:clamp(15px, 3.6vmin, 26px); background:rgba(60,40,0,.5); }
+  #guide.tip small { font-size:.7em; }
   #guide { max-width:min(92vw, 720px);
     padding:10px 22px; border-radius:16px; background:rgba(0,0,0,.45); color:#fff; text-align:center; pointer-events:none;
     font-size:clamp(20px, 5.5vmin, 40px); font-weight:800; line-height:1.15; text-shadow:0 2px 6px rgba(0,0,0,.6); display:none; }
@@ -111,7 +114,7 @@
         <label>Min sheet markers <input type="number" id="minMarkers" step="1"></label>
       </div>
       <div class="row">
-        <label>Side view (lens off the tool, for automatic thickness) <select id="needSideView"><option value="yes">Required</option><option value="no">Not required</option></select></label>
+        <label>Side-view tip (tool off-centre, for automatic thickness) <select id="needSideView"><option value="yes">Show tip</option><option value="no">Off</option></select></label>
       </div>
     </details>
   </div>
@@ -177,10 +180,11 @@ const geos = {};
 
 // ------------------------------------------------------------------ settings
 const DEFAULTS = { paper: 'A4', h4: 50, h5: 50, barH: 150, barV: 100, defPreset: 'flat', defT: 10, clearance: 2, notchD: 28,
-  maxTilt: 3.5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4, needSideView: 'yes' };
+  maxTilt: 5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4, needSideView: 'yes' };
 const NUM = new Set(['blockW', 'minBlocks', 'h4', 'h5', 'barH', 'barV', 'defT', 'clearance', 'notchD', 'maxTilt', 'minDist', 'maxDist', 'minSharp', 'holdMs', 'minMarkers']);
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('foamTracer.settings') || '{}')); } catch (e) {}
+if (S.maxTilt === 3.5) S.maxTilt = 5; // old default (the height model is exact at any tilt; 5° keeps the photo sharp edge to edge)
 for (const k of Object.keys(DEFAULTS)) {
   const el = $(k); if (!el) continue;
   el.value = S[k];
@@ -309,14 +313,21 @@ const CHECK_ORDER = ['markers', 'blocks', 'tilt', 'distance', 'view', 'inside', 
 const CHECK_NAME = { markers: 'Sheet', blocks: 'Blocks', tilt: 'Level', distance: 'Height', view: 'Side view', inside: 'In frame', sharp: 'Sharp' };
 const GUIDE_ORDER = ['markers', 'blocks', 'distance', 'tilt', 'inside', 'view', 'sharp'];
 function drawChecks(r) {
-  $('checks').innerHTML = CHECK_ORDER.map((k) => `<span class="chip ${r.checks[k].ok ? 'ok' : ''}">${r.checks[k].ok ? '✓' : '✕'} ${CHECK_NAME[k]}</span>`).join('');
+  $('checks').innerHTML = CHECK_ORDER.map((k) => { const c = r.checks[k]; return `<span class="chip ${c.ok ? 'ok' : c.advisory ? 'adv' : ''}">${c.ok ? '✓' : c.advisory ? '!' : '✕'} ${CHECK_NAME[k]}</span>`; }).join('');
   const g = $('guide');
-  const bad = GUIDE_ORDER.find((k) => !r.checks[k].ok);
-  if (!bad) { g.style.display = 'none'; return; }
+  const bad = GUIDE_ORDER.find((k) => !r.checks[k].ok && !r.checks[k].advisory);
+  g.classList.remove('tip');
+  if (!bad) {
+    if (r.checks.view && !r.checks.view.ok) {
+      // advisory only: capture still goes ahead
+      g.innerHTML = 'Tip: tool is right under the lens<small>for automatic thickness, put the tool off to one side of the sheet (keep the phone level over the middle). Or capture anyway and type the thickness.</small>';
+      g.classList.add('tip'); g.style.display = 'block';
+    } else g.style.display = 'none';
+    return;
+  }
   const c = r.checks[bad];
   let big, small;
   if (bad === 'distance' && c.dir) { big = c.dir === 'up' ? '⬆ Move the phone up' : '⬇ Move the phone down'; small = c.text.replace(/^[⬆⬇] /, ''); }
-  else if (bad === 'view') { big = 'Move the phone sideways'; small = 'keep the dot off the tool, so its sides show and its thickness can be measured'; }
   else if (bad === 'tilt' && c.dirs) { big = `Lift the ${c.dirs.join('-')} edge`; small = `tilted ${c.deg.toFixed(1)}° · bring the dot into the ring`; }
   else { big = c.text; small = CHECK_NAME[bad]; }
   g.innerHTML = `${big}<small>${small}</small>`;

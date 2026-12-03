@@ -978,7 +978,7 @@
       if (Math.abs(uy) / L > 0.38) dirs.push(uy < 0 ? 'top' : 'bottom');
       if (Math.abs(ux) / L > 0.38) dirs.push(ux < 0 ? 'left' : 'right');
       const arrow = { top: '↑', bottom: '↓', left: '←', right: '→' };
-      const tiltOk = tilt <= (s.maxTiltDeg ?? 3.5);
+      const tiltOk = tilt <= (s.maxTiltDeg ?? 5);
       checks.tilt = { ok: tiltOk, cImg, dirs, deg: tilt,
         text: tiltOk ? `level (${tilt.toFixed(1)}°)` : `${dirs.map((d) => arrow[d]).join('')} raise the ${dirs.join('-')} edge (${tilt.toFixed(1)}°)` };
       const lo = s.minDist ?? 500, hi = s.maxDist ?? 1200;
@@ -1015,10 +1015,13 @@
       }
       top.delete(); seg.mask.delete();
     }
-    checks.view = { ok: s.needSideView === false || !overTool, text: overTool ? 'lens is over the tool: move the phone sideways' : 'side walls in view' };
+    checks.view = { ok: s.needSideView === false || !overTool, text: overTool ? 'tool is under the lens: its thickness can\'t be measured' : 'side walls in view' };
     checks.inside = { ok: tools > 0 && touching === 0, text: tools === 0 ? 'no tool seen' : touching ? 'move tool inside the frame' : `${tools} tool${tools > 1 ? 's' : ''} inside` };
     gray.delete();
-    const allOk = Object.values(checks).every((c) => c.ok);
+    // 'view' is advisory: without side walls in view the photo is still usable, only the
+    // automatic thickness can't be read (the user can type it, or rescan)
+    checks.view.advisory = true;
+    const allOk = Object.entries(checks).every(([k, c]) => c.ok || c.advisory);
     return { checks, allOk, dets, sheet, blocks, tilt, sharp };
   }
 
