@@ -29,9 +29,14 @@
   #scan.active { position:fixed; inset:0; padding:0; max-width:none; background:#000; z-index:5; }
   #video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
   #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
-  #checks { position:absolute; left:8px; right:8px; top:calc(8px + env(safe-area-inset-top)); display:flex; flex-wrap:wrap; gap:6px; }
-  .chip { padding:5px 9px; border-radius:999px; font-size:13px; font-weight:600; background:rgba(229,72,77,.85); }
-  .chip.ok { background:rgba(47,191,113,.85); }
+  #topbar { position:absolute; left:8px; right:8px; top:calc(8px + env(safe-area-inset-top)); display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; }
+  #checks { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; }
+  .chip { padding:4px 8px; border-radius:999px; font-size:12px; font-weight:600; background:rgba(229,72,77,.55); }
+  .chip.ok { background:rgba(47,191,113,.45); }
+  #guide { max-width:min(92vw, 720px);
+    padding:10px 22px; border-radius:16px; background:rgba(0,0,0,.45); color:#fff; text-align:center; pointer-events:none;
+    font-size:clamp(20px, 5.5vmin, 40px); font-weight:800; line-height:1.15; text-shadow:0 2px 6px rgba(0,0,0,.6); display:none; }
+  #guide small { display:block; margin-top:.45em; font-size:.5em; line-height:1.25; font-weight:600; opacity:.85; }
   #scanbar { position:absolute; left:0; right:0; bottom:0; padding:12px 12px calc(12px + env(safe-area-inset-bottom)); display:flex; gap:10px; align-items:center; justify-content:center; background:linear-gradient(transparent, rgba(0,0,0,.7)); }
   #hold { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); font-size:22px; font-weight:700; text-shadow:0 2px 8px #000; display:none; }
   /* review */
@@ -117,7 +122,7 @@
 <section id="scan" class="screen">
   <video id="video" playsinline muted></video>
   <canvas id="overlay"></canvas>
-  <div id="checks"></div>
+  <div id="topbar"><div id="checks"></div><div id="guide"></div></div>
   <div id="hold">Hold still…</div>
   <div id="scanbar">
     <button id="btnCancel">Cancel</button>
@@ -297,8 +302,21 @@ function liveLoop() {
 }
 
 const CHECK_ORDER = ['markers', 'blocks', 'tilt', 'distance', 'inside', 'sharp'];
+// Short names for the small status row; the first failing check is shown big in #guide.
+const CHECK_NAME = { markers: 'Sheet', blocks: 'Blocks', tilt: 'Level', distance: 'Height', inside: 'In frame', sharp: 'Sharp' };
+const GUIDE_ORDER = ['markers', 'blocks', 'distance', 'tilt', 'inside', 'sharp'];
 function drawChecks(r) {
-  $('checks').innerHTML = CHECK_ORDER.map((k) => `<span class="chip ${r.checks[k].ok ? 'ok' : ''}">${r.checks[k].ok ? '✓' : '✕'} ${r.checks[k].text}</span>`).join('');
+  $('checks').innerHTML = CHECK_ORDER.map((k) => `<span class="chip ${r.checks[k].ok ? 'ok' : ''}">${r.checks[k].ok ? '✓' : '✕'} ${CHECK_NAME[k]}</span>`).join('');
+  const g = $('guide');
+  const bad = GUIDE_ORDER.find((k) => !r.checks[k].ok);
+  if (!bad) { g.style.display = 'none'; return; }
+  const c = r.checks[bad];
+  let big, small;
+  if (bad === 'distance' && c.dir) { big = c.dir === 'up' ? '⬆ Move the phone up' : '⬇ Move the phone down'; small = c.text.replace(/^[⬆⬇] /, ''); }
+  else if (bad === 'tilt' && c.dirs) { big = `Lift the ${c.dirs.join('-')} edge`; small = `tilted ${c.deg.toFixed(1)}° · bring the dot into the ring`; }
+  else { big = c.text; small = CHECK_NAME[bad]; }
+  g.innerHTML = `${big}<small>${small}</small>`;
+  g.style.display = 'block';
 }
 function drawOverlay(r, scale) {
   const o = $('overlay'), v = $('video');
@@ -330,13 +348,76 @@ function drawOverlay(r, scale) {
       // Raising the phone edge on the circle's side brings it onto the +.
       const [x, y] = P(Core.applyH(Hi, r.blocks.C[0], r.blocks.C[1]));
       const [cx, cy] = P([v.videoWidth * scale / 2, v.videoHeight * scale / 2]);
-      const ok = r.checks.tilt.ok, dpr = devicePixelRatio;
-      ctx.strokeStyle = ok ? '#2fbf71' : '#ffb224'; ctx.lineWidth = 3 * dpr;
-      ctx.beginPath(); ctx.moveTo(cx - 16 * dpr, cy); ctx.lineTo(cx + 16 * dpr, cy); ctx.moveTo(cx, cy - 16 * dpr); ctx.lineTo(cx, cy + 16 * dpr); ctx.stroke();
-      if (!ok) { ctx.setLineDash([6 * dpr, 6 * dpr]); ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]); }
-      ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 14 * dpr, 0, 7); ctx.stroke();
+      drawLevel(ctx, r, [cx, cy], [x, y], { ox, oy, w: v.videoWidth * k, h: v.videoHeight * k });
     }
   }
+}
+
+// Big translucent spirit level: a ring at the frame centre, a dot at the point straight below the
+// lens (keep it inside the ring), and a glowing band + arrow on the phone edge(s) to lift.
+function drawLevel(ctx, r, [cx, cy], [x, y], box) {
+  const t = r.checks.tilt, ok = t.ok, m = Math.min(box.w, box.h);
+  const R = 0.11 * m, col = ok ? '47,191,113' : '255,178,36';
+  ctx.save();
+  ctx.lineWidth = Math.max(3, 0.012 * m);
+  ctx.strokeStyle = `rgba(${col},.9)`; ctx.fillStyle = `rgba(${col},.12)`;
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx - R * 0.25, cy); ctx.lineTo(cx + R * 0.25, cy); ctx.moveTo(cx, cy - R * 0.25); ctx.lineTo(cx, cy + R * 0.25); ctx.stroke();
+  // the dot, clamped to the visible frame so it never disappears
+  const pad = 0.06 * m;
+  const bx = Math.min(box.ox + box.w - pad, Math.max(box.ox + pad, x)), by = Math.min(box.oy + box.h - pad, Math.max(box.oy + pad, y));
+  if (!ok) {
+    ctx.setLineDash([0.03 * m, 0.03 * m]); ctx.strokeStyle = `rgba(${col},.7)`;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(bx, by); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.fillStyle = ok ? 'rgba(47,191,113,.75)' : 'rgba(255,255,255,.75)';
+  ctx.strokeStyle = 'rgba(0,0,0,.5)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(bx, by, 0.045 * m, 0, 7); ctx.fill(); ctx.stroke();
+  if (!ok && t.dirs) {
+    // glow along each edge to lift, with a big arrow pointing at it
+    const band = 0.09 * m;
+    for (const d of t.dirs) {
+      let g;
+      if (d === 'top') g = ctx.createLinearGradient(0, box.oy, 0, box.oy + band);
+      if (d === 'bottom') g = ctx.createLinearGradient(0, box.oy + box.h, 0, box.oy + box.h - band);
+      if (d === 'left') g = ctx.createLinearGradient(box.ox, 0, box.ox + band, 0);
+      if (d === 'right') g = ctx.createLinearGradient(box.ox + box.w, 0, box.ox + box.w - band, 0);
+      g.addColorStop(0, 'rgba(255,178,36,.55)'); g.addColorStop(1, 'rgba(255,178,36,0)');
+      ctx.fillStyle = g;
+      if (d === 'top') ctx.fillRect(box.ox, box.oy, box.w, band);
+      if (d === 'bottom') ctx.fillRect(box.ox, box.oy + box.h - band, box.w, band);
+      if (d === 'left') ctx.fillRect(box.ox, box.oy, band, box.h);
+      if (d === 'right') ctx.fillRect(box.ox + box.w - band, box.oy, band, box.h);
+    }
+    // one arrow from the ring toward the edge(s) to lift
+    const ux = (t.dirs.includes('left') ? -1 : t.dirs.includes('right') ? 1 : 0), uy = (t.dirs.includes('top') ? -1 : t.dirs.includes('bottom') ? 1 : 0);
+    const L = Math.hypot(ux, uy) || 1, ax = ux / L, ay = uy / L;
+    const s0 = R * 1.25, s1 = Math.min(box.w, box.h) * 0.36, hw = 0.05 * m;
+    const tx = cx + ax * s1, ty = cy + ay * s1, nx = -ay, ny = ax;
+    ctx.fillStyle = 'rgba(255,178,36,.6)'; ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + ax * s0 + nx * hw * 0.45, cy + ay * s0 + ny * hw * 0.45);
+    ctx.lineTo(tx - ax * hw * 1.6 + nx * hw * 0.45, ty - ay * hw * 1.6 + ny * hw * 0.45);
+    ctx.lineTo(tx - ax * hw * 1.6 + nx * hw * 1.3, ty - ay * hw * 1.6 + ny * hw * 1.3);
+    ctx.lineTo(tx, ty);
+    ctx.lineTo(tx - ax * hw * 1.6 - nx * hw * 1.3, ty - ay * hw * 1.6 - ny * hw * 1.3);
+    ctx.lineTo(tx - ax * hw * 1.6 - nx * hw * 0.45, ty - ay * hw * 1.6 - ny * hw * 0.45);
+    ctx.lineTo(cx + ax * s0 - nx * hw * 0.45, cy + ay * s0 - ny * hw * 0.45);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.font = `800 ${Math.round(0.055 * m)}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 0.012 * m; ctx.strokeStyle = 'rgba(0,0,0,.55)'; ctx.fillStyle = '#fff';
+    const lx = cx + ax * (s0 + s1) / 2 - nx * hw * 2.4, ly = cy + ay * (s0 + s1) / 2 - ny * hw * 2.4;
+    ctx.strokeText('LIFT', lx, ly); ctx.fillText('LIFT', lx, ly);
+  }
+  // height: big up/down chevrons either side of the ring
+  const dist = r.checks.distance;
+  if (dist && dist.dir) {
+    ctx.font = `900 ${Math.round(0.16 * m)}px system-ui`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(76,154,255,.55)'; ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 0.008 * m;
+    const ch = dist.dir === 'up' ? '⬆' : '⬇';
+    for (const sx of [-1, 1]) { const px = cx + sx * R * 2.2; ctx.strokeText(ch, px, cy); ctx.fillText(ch, px, cy); }
+  }
+  ctx.restore();
 }
 
 async function capture(manual) {

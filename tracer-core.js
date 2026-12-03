@@ -858,10 +858,10 @@
       if (Math.abs(ux) / L > 0.38) dirs.push(ux < 0 ? 'left' : 'right');
       const arrow = { top: '↑', bottom: '↓', left: '←', right: '→' };
       const tiltOk = tilt <= (s.maxTiltDeg ?? 3.5);
-      checks.tilt = { ok: tiltOk, cImg,
+      checks.tilt = { ok: tiltOk, cImg, dirs, deg: tilt,
         text: tiltOk ? `level (${tilt.toFixed(1)}°)` : `${dirs.map((d) => arrow[d]).join('')} raise the ${dirs.join('-')} edge (${tilt.toFixed(1)}°)` };
       const lo = s.minDist ?? 500, hi = s.maxDist ?? 1200;
-      checks.distance = { ok: blocks.D >= lo && blocks.D <= hi,
+      checks.distance = { ok: blocks.D >= lo && blocks.D <= hi, dir: blocks.D < lo ? 'up' : blocks.D > hi ? 'down' : null,
         text: blocks.D < lo ? `⬆ move phone up (${(blocks.D / 1000).toFixed(2)} m)` : blocks.D > hi ? `⬇ move phone down (${(blocks.D / 1000).toFixed(2)} m)` : `height ${(blocks.D / 1000).toFixed(2)} m` };
     } else {
       checks.tilt = { ok: false, text: 'tilt ?' };
