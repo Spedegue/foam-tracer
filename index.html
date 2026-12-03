@@ -155,6 +155,10 @@
     <label>Threshold <input type="range" id="thr" min="0" max="255"> <span id="thrVal" class="dim"></span></label>
     <button id="btnAutoThr">Auto</button>
   </div>
+  <div class="row">
+    <span class="dim">Draw lines</span>
+    <span class="seg" id="linesOn"><button data-v="top" class="on">on the tool (matches photo)</button><button data-v="sheet">on the sheet (true position)</button></span>
+  </div>
   <div id="reviewWrap"><canvas id="reviewCanvas"></canvas></div>
   <div class="card">
     <h2>Tools</h2>
@@ -603,14 +607,44 @@ function drawReview() {
   // mask tint
   const P = ([x, y]) => [(x - x0) * k, (y - y0) * k];
   const path = (p) => { ctx.beginPath(); p.forEach((q, i) => { const [a, b] = P(q); i ? ctx.lineTo(a, b) : ctx.moveTo(a, b); }); ctx.closePath(); };
+  const dpr = devicePixelRatio;
+  // 'top' view: lift the footprint and cut line to the tool's top height, where the photo shows its
+  // edge, so they line up with the picture. 'sheet' view: true positions on the sheet (what is exported).
+  const onTop = S.linesOn !== 'sheet' && R.blocks.ok;
   R.tools.forEach((t, i) => {
     const col = COLORS[i % COLORS.length];
-    ctx.globalAlpha = 0.18; ctx.fillStyle = col; path(t.outline); ctx.fill(); ctx.globalAlpha = 1;
-    ctx.setLineDash([4, 4]); ctx.lineWidth = 1.2; ctx.strokeStyle = col; path(t.outline); ctx.stroke(); ctx.setLineDash([]);
-    ctx.lineWidth = 2.2; for (const c of t.cut) { path(c); ctx.stroke(); }
+    const e = effThickness(i), Tl = onTop ? (t.preset === 'rounded' ? e.T / 2 : e.T) : 0;
+    const f = Tl ? R.blocks.D / (R.blocks.D - Tl) : 1, C0 = R.blocks.C || [0, 0];
+    const lift = (p) => (f === 1 ? p : p.map(([x, y]) => [C0[0] + (x - C0[0]) * f, C0[1] + (y - C0[1]) * f]));
+    // 1. edge seen in the photo (the tool's top, which looks bigger because it is nearer the lens)
+    ctx.setLineDash([5 * dpr, 4 * dpr]); ctx.lineWidth = 3 * dpr; ctx.strokeStyle = 'rgba(0,0,0,.55)'; path(R.raw[i]); ctx.stroke();
+    ctx.lineWidth = 1.4 * dpr; ctx.strokeStyle = '#ffe14d'; path(R.raw[i]); ctx.stroke(); ctx.setLineDash([]);
+    // 2. true footprint on the sheet (height-corrected)
+    ctx.globalAlpha = 0.16; ctx.fillStyle = col; path(lift(t.outline)); ctx.fill(); ctx.globalAlpha = 1;
+    ctx.lineWidth = 1.2 * dpr; ctx.strokeStyle = col; path(lift(t.outline)); ctx.stroke();
+    // 3. cut line = footprint + clearance
+    ctx.lineWidth = 2.6 * dpr; for (const c of t.cut) { path(lift(c)); ctx.stroke(); }
     ctx.fillStyle = col; ctx.font = `${Math.round(13 * devicePixelRatio)}px system-ui`;
     const bb = bboxOf(t.outline); const [lx, ly] = P([bb.x0, bb.y0 - 2]); ctx.fillText(toolSettings[i].name, lx, ly);
   });
+  // legend
+  if (R.tools.length) {
+    const fs = Math.round(12 * dpr), lh = fs * 1.5, items = [
+      ['dash', '#ffe14d', 'edge found in photo'],
+      ['thin', COLORS[0], onTop ? 'tool outline (measured), drawn at its top' : 'tool footprint on the sheet'],
+      ['thick', COLORS[0], `cut line (outline + ${S.clearance} mm)`]];
+    ctx.font = `${fs}px system-ui`;
+    const bw = Math.max(...items.map((it) => ctx.measureText(it[2]).width)) + 44 * dpr, bh = lh * items.length + 8 * dpr;
+    ctx.fillStyle = 'rgba(255,255,255,.88)'; ctx.fillRect(6 * dpr, 6 * dpr, bw, bh);
+    items.forEach(([kind, c, label], j) => {
+      const y = 6 * dpr + 4 * dpr + lh * (j + 0.5), x = 12 * dpr;
+      ctx.strokeStyle = c; ctx.lineWidth = (kind === 'thick' ? 2.6 : 1.6) * dpr; ctx.setLineDash(kind === 'dash' ? [5 * dpr, 4 * dpr] : []);
+      if (kind === 'dash') { ctx.strokeStyle = '#000'; ctx.lineWidth = 3 * dpr; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 24 * dpr, y); ctx.stroke(); ctx.strokeStyle = c; ctx.lineWidth = 1.4 * dpr; }
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 24 * dpr, y); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = '#111'; ctx.textBaseline = 'middle'; ctx.fillText(label, x + 30 * dpr, y);
+    });
+    ctx.textBaseline = 'alphabetic';
+  }
   ctx.fillStyle = '#ff00aa';
   for (const [x, y] of seeds) { const [a, b] = P([x, y]); ctx.beginPath(); ctx.arc(a, b, 5 * devicePixelRatio, 0, 7); ctx.fill(); }
   if (R.blocks.ok) { const [a, b] = P(R.blocks.C); ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(a, b, 6, 0, 7); ctx.moveTo(a - 10, b); ctx.lineTo(a + 10, b); ctx.moveTo(a, b - 10); ctx.lineTo(a, b + 10); ctx.stroke(); }
@@ -651,6 +685,9 @@ $('thr').onchange = () => runPipeline(parseInt($('thr').value, 10));
 $('btnAutoThr').onclick = () => { seeds = []; runPipeline(null); };
 $('clearance2').onchange = () => { S.clearance = parseFloat($('clearance2').value); $('clearance').value = S.clearance; save(); rebuild(); };
 $('btnBack').onclick = () => show('home');
+function syncLinesOn() { document.querySelectorAll('#linesOn button').forEach((b) => b.classList.toggle('on', b.dataset.v === (S.linesOn || 'top'))); }
+document.querySelectorAll('#linesOn button').forEach((b) => b.onclick = () => { S.linesOn = b.dataset.v; save(); syncLinesOn(); if (R && R.ok) drawReview(); });
+syncLinesOn();
 $('btnSide').onclick = () => { if (!R || !R.ok) return; sideMode = true; startScan(); };
 $('fileSide').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return;

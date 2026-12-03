@@ -722,8 +722,9 @@
   function offsetPolys(ClipperLib, polys, deltaMm, extraCircles = []) {
     const SC = 1000;
     const toPath = (p) => p.map(([x, y]) => ({ X: Math.round(x * SC), Y: Math.round(y * SC) }));
-    const co = new ClipperLib.ClipperOffset(2, 0.02 * SC);
-    for (const p of polys) co.AddPath(toPath(p), ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+    // mitred joins: the cut line keeps the tool's corners, notches and steps crisp instead of rounding them
+    const co = new ClipperLib.ClipperOffset(2.5, 0.02 * SC);
+    for (const p of polys) co.AddPath(toPath(p), ClipperLib.JoinType.jtMiter, ClipperLib.EndType.etClosedPolygon);
     let sol = new ClipperLib.Paths();
     co.Execute(sol, deltaMm * SC);
     if (extraCircles.length) {
