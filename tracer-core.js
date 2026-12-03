@@ -186,7 +186,20 @@
     for (let i = 0; i < obs.length; i++) ce += r[3 * i] ** 2 + r[3 * i + 1] ** 2;
     const fitRmsMm = Math.sqrt(ce / obs.length);
     const dSpread = obs.length > 1 ? Math.abs(obs[0].Dsz - obs[1].Dsz) / x[2] : 0;
-    return { ok: true, n: obs.length, C: [x[0], x[1]], D: x[2], fitRmsMm, dSpread, obs };
+    // Height check: each block's apparent size gives its own camera height, which is
+    // proportional to the height entered for it. If they disagree, say what each block's height
+    // would have to be for the other one to be right.
+    let heightHint = null;
+    // (Only trusted when the photo resolves the top markers well: at ~3 px/mm the sizes are too noisy.)
+    if (obs.length === 2 && (sheet.pxPerMm ?? 0) >= 5) {
+      const [a, b] = obs;
+      const hint = [
+        { id: a.id, entered: a.h, implied: a.h * b.Dsz / a.Dsz },
+        { id: b.id, entered: b.h, implied: b.h * a.Dsz / b.Dsz },
+      ];
+      if (hint.every((x) => Math.abs(x.implied - x.entered) > Math.max(3, 0.08 * x.entered))) heightHint = hint;
+    }
+    return { ok: true, n: obs.length, C: [x[0], x[1]], D: x[2], fitRmsMm, dSpread, obs, heightHint };
   }
 
   /** Tilt of the optical axis from vertical (deg): the image centre's ray hits the paper D·tanθ from C. */
@@ -352,16 +365,69 @@
     cv.GaussianBlur(gray, gray, new cv.Size(0, 0), Math.max(0.6, 0.15 * ppm));
     // Otsu over the valid region only
     let thr = opts.threshold;
-    if (thr == null) thr = otsu(gray, valid);
     const mask = new cv.Mat();
-    cv.threshold(gray, mask, thr, 255, cv.THRESH_BINARY_INV);
-    cv.bitwise_and(mask, valid, mask);
+    if (thr == null) {
+      const t = autoThreshold(gray, valid);
+      thr = t.hi;
+      cv.threshold(gray, mask, t.hi, 255, cv.THRESH_BINARY_INV);
+      cv.bitwise_and(mask, valid, mask);
+      if (t.lo < t.hi) {
+        // A mid-grey class sits between dark objects and paper. Where it is attached to a dark
+        // object it is that object's cast shadow: cut at the lower threshold there. Mid-grey
+        // regions with no dark core are objects in their own right and are kept whole.
+        const low = new cv.Mat();
+        cv.threshold(gray, low, t.lo, 255, cv.THRESH_BINARY_INV);
+        cv.bitwise_and(low, mask, low);
+        const labels = new cv.Mat();
+        const nl = cv.connectedComponents(mask, labels, 8, cv.CV_32S);
+        const hasCore = new Uint8Array(nl);
+        const L = labels.data32S, lo = low.data, md = mask.data;
+        for (let i = 0; i < L.length; i++) if (lo[i]) hasCore[L[i]] = 1;
+        for (let i = 0; i < L.length; i++) if (md[i] && hasCore[L[i]] && !lo[i]) md[i] = 0;
+        labels.delete(); low.delete();
+        thr = t.lo;
+      }
+    } else {
+      cv.threshold(gray, mask, thr, 255, cv.THRESH_BINARY_INV);
+      cv.bitwise_and(mask, valid, mask);
+    }
     const k = Math.max(1, Math.round((opts.closeMm ?? 1.0) * ppm)) | 1;
     const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k));
     cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, ker);
     cv.morphologyEx(mask, mask, cv.MORPH_OPEN, ker);
     ker.delete(); gray.delete(); valid.delete();
     return { mask, threshold: thr };
+  }
+
+  /**
+   * Automatic threshold. Two-class Otsu (paper vs tool), unless a three-class split finds a
+   * distinct mid-grey class between a clearly dark class and the paper: that is a cast shadow
+   * (or reflected-colour shadow), so the edge is put halfway between the dark class and it.
+   */
+  function autoThreshold(gray, valid) {
+    const hist = new Float64Array(256);
+    const g = gray.data, v = valid.data;
+    let n = 0;
+    for (let i = 0; i < g.length; i++) if (v[i]) { hist[g[i]]++; n++; }
+    if (!n) return 128;
+    const P = new Float64Array(257), S = new Float64Array(257);
+    for (let i = 0; i < 256; i++) { P[i + 1] = P[i] + hist[i]; S[i + 1] = S[i] + i * hist[i]; }
+    const cls = (a, b) => { const w = P[b] - P[a]; return w > 0 ? [w, (S[b] - S[a]) / w] : [0, 0]; };
+    let best = -1, t1 = 0, t2 = 0;
+    for (let a = 1; a < 255; a++) {
+      const [w0, m0] = cls(0, a); if (!w0) continue;
+      for (let b = a + 1; b < 256; b++) {
+        const [w1, m1] = cls(a, b), [w2, m2] = cls(b, 256);
+        if (!w1 || !w2) continue;
+        const sb = w0 * m0 * m0 + w1 * m1 * m1 + w2 * m2 * m2;
+        if (sb > best) { best = sb; t1 = a; t2 = b; }
+      }
+    }
+    const [w0, m0] = cls(0, t1), [w1, m1] = cls(t1, t2), [, m2] = cls(t2, 256);
+    const paper = m2;
+    const shadowLike = w1 > 0.01 * n && m0 < 0.45 * paper && m1 > 0.45 * paper && m1 < 0.93 * paper && (m1 - m0) > 0.2 * paper && w0 > 0.002 * n;
+    const hi = otsu(gray, valid);
+    return { hi, lo: shadowLike ? Math.min(hi, Math.round((m0 + m1) / 2)) : hi };
   }
 
   function otsu(gray, valid) {
@@ -653,6 +719,10 @@
    * Fast checks on a live (reduced-size) frame. Returns {checks: {name: {ok, text}}, allOk, ...}.
    * s: {heights, minSheetMarkers, maxTiltDeg, minDist, maxDist, minSharp}
    */
+  function checks_markers_text(n, total, min) {
+    return n >= min ? `${n}/${total} markers` : `${n}/${total} markers: show the whole sheet`;
+  }
+
   function liveCheck(cv, rgba, geo, s, detector) {
     const gray = new cv.Mat();
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
@@ -661,7 +731,7 @@
     const nTotal = Object.keys(geo.markers).length;
     const checks = {};
     const sheet = solveSheet(cv, dets, geo);
-    checks.markers = { ok: sheet.ok && nSheet >= (s.minSheetMarkers ?? 4), text: `${nSheet}/${nTotal} sheet markers` };
+    checks.markers = { ok: sheet.ok && nSheet >= (s.minSheetMarkers ?? 4), text: checks_markers_text(nSheet, nTotal, s.minSheetMarkers ?? 4) };
     let blocks = { ok: false };
     if (sheet.ok) blocks = solveBlocks(dets, sheet, geo, s.heights);
     const nb = blocks.n || 0;
@@ -669,8 +739,21 @@
     let tilt = null;
     if (blocks.ok) {
       tilt = tiltDeg(sheet, blocks, rgba.cols, rgba.rows);
-      checks.tilt = { ok: tilt <= (s.maxTiltDeg ?? 3.5), text: `tilt ${tilt.toFixed(1)}°` };
-      checks.distance = { ok: blocks.D >= (s.minDist ?? 500) && blocks.D <= (s.maxDist ?? 1200), text: `height ${(blocks.D / 1000).toFixed(2)} m` };
+      // Where the point straight below the lens appears in the frame: raise the phone edge on
+      // that side to level it (like centring the bubble of a spirit level).
+      const cImg = applyH(sheet.Hinv, blocks.C[0], blocks.C[1]);
+      const ux = (cImg[0] - rgba.cols / 2), uy = (cImg[1] - rgba.rows / 2);
+      const L = Math.hypot(ux, uy) || 1;
+      const dirs = [];
+      if (Math.abs(uy) / L > 0.38) dirs.push(uy < 0 ? 'top' : 'bottom');
+      if (Math.abs(ux) / L > 0.38) dirs.push(ux < 0 ? 'left' : 'right');
+      const arrow = { top: '↑', bottom: '↓', left: '←', right: '→' };
+      const tiltOk = tilt <= (s.maxTiltDeg ?? 3.5);
+      checks.tilt = { ok: tiltOk, cImg,
+        text: tiltOk ? `level (${tilt.toFixed(1)}°)` : `${dirs.map((d) => arrow[d]).join('')} raise the ${dirs.join('-')} edge (${tilt.toFixed(1)}°)` };
+      const lo = s.minDist ?? 500, hi = s.maxDist ?? 1200;
+      checks.distance = { ok: blocks.D >= lo && blocks.D <= hi,
+        text: blocks.D < lo ? `⬆ move phone up (${(blocks.D / 1000).toFixed(2)} m)` : blocks.D > hi ? `⬇ move phone down (${(blocks.D / 1000).toFixed(2)} m)` : `height ${(blocks.D / 1000).toFixed(2)} m` };
     } else {
       checks.tilt = { ok: false, text: 'tilt ?' };
       checks.distance = { ok: false, text: 'height ?' };
@@ -684,7 +767,7 @@
       x1 = Math.min(gray.cols, Math.ceil(x1)); y1 = Math.min(gray.rows, Math.ceil(y1));
       if (x1 - x0 > 16 && y1 - y0 > 16) sharp = sharpness(cv, gray, new cv.Rect(x0, y0, x1 - x0, y1 - y0));
     }
-    checks.sharp = { ok: sharp >= (s.minSharp ?? 150), text: `sharpness ${Math.round(sharp)}` };
+    checks.sharp = { ok: sharp >= (s.minSharp ?? 150), text: sharp >= (s.minSharp ?? 150) ? 'sharp' : 'blurry: hold still' };
     // tool fully inside the work area
     let tools = 0, touching = 0;
     if (sheet.ok) {
@@ -700,7 +783,7 @@
       }
       top.delete(); seg.mask.delete();
     }
-    checks.inside = { ok: tools > 0 && touching === 0, text: tools === 0 ? 'no tool seen' : touching ? 'tool crosses frame edge' : `${tools} tool${tools > 1 ? 's' : ''} inside` };
+    checks.inside = { ok: tools > 0 && touching === 0, text: tools === 0 ? 'no tool seen' : touching ? 'move tool inside the frame' : `${tools} tool${tools > 1 ? 's' : ''} inside` };
     gray.delete();
     const allOk = Object.values(checks).every((c) => c.ok);
     return { checks, allOk, dets, sheet, blocks, tilt, sharp };

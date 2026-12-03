@@ -304,9 +304,16 @@ function drawOverlay(r, scale) {
     ctx.beginPath();
     [[w.x0, w.y0], [w.x1, w.y0], [w.x1, w.y1], [w.x0, w.y1]].forEach((q, i) => { const [x, y] = P(Core.applyH(Hi, q[0], q[1])); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
     ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
-    if (r.blocks.ok) { // crosshair at the point below the lens
+    if (r.blocks.ok) {
+      // level guide: a + at the frame centre and a circle at the point straight below the lens.
+      // Raising the phone edge on the circle's side brings it onto the +.
       const [x, y] = P(Core.applyH(Hi, r.blocks.C[0], r.blocks.C[1]));
-      ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 12 * devicePixelRatio, 0, 7); ctx.stroke();
+      const [cx, cy] = P([v.videoWidth * scale / 2, v.videoHeight * scale / 2]);
+      const ok = r.checks.tilt.ok, dpr = devicePixelRatio;
+      ctx.strokeStyle = ok ? '#2fbf71' : '#ffb224'; ctx.lineWidth = 3 * dpr;
+      ctx.beginPath(); ctx.moveTo(cx - 16 * dpr, cy); ctx.lineTo(cx + 16 * dpr, cy); ctx.moveTo(cx, cy - 16 * dpr); ctx.lineTo(cx, cy + 16 * dpr); ctx.stroke();
+      if (!ok) { ctx.setLineDash([6 * dpr, 6 * dpr]); ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]); }
+      ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.arc(x, y, 14 * dpr, 0, 7); ctx.stroke();
     }
   }
 }
@@ -383,7 +390,10 @@ function runPipeline(threshold, label) {
   else q.push('<span class="warn">reference blocks not found: no height correction</span>');
   if (R.droppedNearBlocks) q.push(`ignored ${R.droppedNearBlocks} shape${R.droppedNearBlocks > 1 ? 's' : ''} touching a block (shadow): keep tools clear of the blocks`);
   if (R.sheet.pxPerMm < 3) q.push('<span class="warn">low resolution: zoom in or move closer</span>');
-  if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check they sit on their footprints and the heights are right</span>');
+  if (R.blocks.ok && R.blocks.heightHint) {
+    const [a, b] = R.blocks.heightHint;
+    q.push(`<span class="warn">block heights don't match: either block ${a.id} is really ~${a.implied.toFixed(1)} mm (entered ${a.entered}), or block ${b.id} is really ~${b.implied.toFixed(1)} mm (entered ${b.entered}). Measure them and update the settings.</span>`);
+  } else if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check each sits centred on its footprint</span>');
   $('qualityNote').innerHTML = q.join(' · ');
   $('reviewInfo').textContent = `${R.label} · ${Math.round(performance.now() - t0)} ms`;
   status('Ready');

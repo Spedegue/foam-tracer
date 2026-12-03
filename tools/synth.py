@@ -71,6 +71,17 @@ def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0
         uv = cam.project(poly3d)
         cv2.fillPoly(img, [np.round(uv * 16).astype(np.int32)], int(val), lineType=cv2.LINE_8, shift=4)
 
+    # soft cast shadows on the paper (drawn before the tools)
+    for tool in tools:
+        if tool.get("shadow"):
+            dx, dy, depth = tool["shadow"]
+            sh = np.zeros((IMG_H, IMG_W), np.float32)
+            for z, poly in tool_slices(tool):
+                if z == 0:
+                    uv = cam.project(np.column_stack([poly + [dx, dy], np.zeros(len(poly))]))
+                    cv2.fillPoly(sh, [np.round(uv).astype(np.int32)], 1.0)
+            sh = cv2.GaussianBlur(sh, (0, 0), 8)
+            img = np.clip(img.astype(np.float32) * (1 - depth * sh), 0, 255).astype(np.uint8)
     # tools: stack of horizontal slices (union of projections = silhouette)
     for tool in tools:
         for z, poly in tool_slices(tool):
@@ -178,6 +189,10 @@ def scenarios(geo):
     yield "blocks_swapped", Cam([mx + 20, my - 10, 800], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx, my, L=160, ang=95).tolist()),
     ], {4: 50.0, 5: 47.0}, {}, True
+    sq = [[mx - 41, my - 41], [mx + 41, my - 41], [mx + 41, my + 41], [mx - 41, my + 41]]
+    yield "dark_box_cast_shadow", Cam([mx + 10, my - 20, 530], yaw=90), [
+        dict(kind="prism", thickness=25, outline=sq, gray=60, shadow=(3, 18, 0.45)),
+    ], H, {}
     yield "uneven_light", Cam([mx + 30, my, 750], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx - 15, my, L=170, ang=85).tolist()),
         dict(kind="rod", thickness=25, p0=[mx + 35, my - 55], p1=[mx + 35, my + 70], gray=140),
