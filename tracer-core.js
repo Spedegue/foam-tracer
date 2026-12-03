@@ -236,6 +236,15 @@
     return out;
   }
 
+  function pointInPoly([x, y], poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [xi, yi] = poly[i], [xj, yj] = poly[j];
+      if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+  }
+
   function convexHull(pts) {
     const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
     const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
@@ -607,8 +616,19 @@
       const m = grabcutRefine(cv, top, seg.mask, settings.grabcutSeeds, ppm);
       seg.mask.delete(); seg = { mask: m, threshold: seg.threshold };
     }
-    const raw = traceContours(cv, seg.mask, ppm, settings.minAreaMm2 ?? 150);
-    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, raw };
+    let raw = traceContours(cv, seg.mask, ppm, settings.minAreaMm2 ?? 150);
+    // Drop blobs that touch a block's exclusion zone: that's the block's cast shadow or side,
+    // never a tool (tools must not touch the blocks).
+    let droppedNearBlocks = 0;
+    if (blocks.ok) {
+      const zones = blockShadowPolys(geo, blocks, 4);
+      raw = raw.filter((c) => {
+        const hit = c.some((p) => zones.some((z) => pointInPoly(p, z)));
+        if (hit) droppedNearBlocks++;
+        return !hit;
+      });
+    }
+    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, raw, droppedNearBlocks };
     res.tools = buildOutlines(ClipperLib, raw, blocks, settings);
     res.ms = Date.now() - t0;
     return res;
@@ -671,7 +691,8 @@
       const ppm = 2;
       const top = warpTopDown(cv, rgba, sheet, geo, ppm);
       const seg = segment(cv, top, geo, blocks.ok ? blocks : null, { ppm, threshold: null, closeMm: 2 });
-      const cs = traceContours(cv, seg.mask, ppm, s.minAreaMm2 ?? 150);
+      let cs = traceContours(cv, seg.mask, ppm, s.minAreaMm2 ?? 150);
+      if (blocks.ok) { const zones = blockShadowPolys(geo, blocks, 4); cs = cs.filter((c) => !c.some((p) => zones.some((z) => pointInPoly(p, z)))); }
       const w = geo.work_area, m = 1.5;
       for (const c of cs) {
         tools++;

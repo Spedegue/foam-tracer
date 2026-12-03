@@ -180,7 +180,7 @@ def scenarios(geo):
     ], {4: 50.0, 5: 47.0}, {}, True
     yield "uneven_light", Cam([mx + 30, my, 750], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx - 15, my, L=170, ang=85).tolist()),
-        dict(kind="rod", thickness=25, p0=[mx + 35, my - 70], p1=[mx + 35, my + 60], gray=140),
+        dict(kind="rod", thickness=25, p0=[mx + 35, my - 55], p1=[mx + 35, my + 70], gray=140),
     ], H, {}, False, dict(gradient=0.35, shadow=(1600, 1300, 450), shadow_depth=0.45)
 
 

@@ -378,6 +378,7 @@ function runPipeline(threshold, label) {
   q.push(`${R.dets.length} markers, sheet fit ${R.sheet.rmsMm.toFixed(2)} mm, ${R.sheet.pxPerMm.toFixed(1)} px/mm`);
   if (R.blocks.ok) q.push(`camera ${(R.blocks.D / 1000).toFixed(2)} m up, tilt ${R.tilt.toFixed(1)}°, block fit ${R.blocks.fitRmsMm.toFixed(2)} mm`);
   else q.push('<span class="warn">reference blocks not found: no height correction</span>');
+  if (R.droppedNearBlocks) q.push(`ignored ${R.droppedNearBlocks} shape${R.droppedNearBlocks > 1 ? 's' : ''} touching a block (shadow): keep tools clear of the blocks`);
   if (R.sheet.pxPerMm < 3) q.push('<span class="warn">low resolution: zoom in or move closer</span>');
   if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check they sit on their footprints and the heights are right</span>');
   $('qualityNote').innerHTML = q.join(' · ');
