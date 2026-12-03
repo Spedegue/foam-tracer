@@ -144,8 +144,11 @@
     if (!obs.length) return { ok: false, n: 0, reason: 'no reference block seen' };
     if (obs.some((o) => !(o.sSize > 1.0005))) return { ok: false, n: obs.length, obs, reason: 'block marker not magnified (height wrong?)' };
 
-    // Joint least squares over (Cx, Cy, D): centroid equations + size equations.
-    const SIZE_W = 100; // a 0.003 magnification error ~ 0.3 mm of centroid error
+    // Least squares over (Cx, Cy, D). With two blocks the centroids alone fix all three (their
+    // spacing gives the magnification, which is far more robust than the marker's apparent size:
+    // a 0.2 mm print tolerance on the 24 mm top marker would move D by ~20%). The size equation is
+    // only used when a single block is seen.
+    const SIZE_W = obs.length >= 2 ? 0 : 100;
     let x = [obs.reduce((s, o) => s + o.Csz[0], 0) / obs.length,
       obs.reduce((s, o) => s + o.Csz[1], 0) / obs.length,
       obs.reduce((s, o) => s + o.Dsz, 0) / obs.length];
@@ -186,20 +189,7 @@
     for (let i = 0; i < obs.length; i++) ce += r[3 * i] ** 2 + r[3 * i + 1] ** 2;
     const fitRmsMm = Math.sqrt(ce / obs.length);
     const dSpread = obs.length > 1 ? Math.abs(obs[0].Dsz - obs[1].Dsz) / x[2] : 0;
-    // Height check: each block's apparent size gives its own camera height, which is
-    // proportional to the height entered for it. If they disagree, say what each block's height
-    // would have to be for the other one to be right.
-    let heightHint = null;
-    // (Only trusted when the photo resolves the top markers well: at ~3 px/mm the sizes are too noisy.)
-    if (obs.length === 2 && (sheet.pxPerMm ?? 0) >= 5) {
-      const [a, b] = obs;
-      const hint = [
-        { id: a.id, entered: a.h, implied: a.h * b.Dsz / a.Dsz },
-        { id: b.id, entered: b.h, implied: b.h * a.Dsz / b.Dsz },
-      ];
-      if (hint.every((x) => Math.abs(x.implied - x.entered) > Math.max(3, 0.08 * x.entered))) heightHint = hint;
-    }
-    return { ok: true, n: obs.length, C: [x[0], x[1]], D: x[2], fitRmsMm, dSpread, obs, heightHint };
+    return { ok: true, n: obs.length, C: [x[0], x[1]], D: x[2], fitRmsMm, dSpread, obs };
   }
 
   /** Tilt of the optical axis from vertical (deg): the image centre's ray hits the paper D·tanθ from C. */
@@ -395,8 +385,127 @@
     const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k));
     cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, ker);
     cv.morphologyEx(mask, mask, cv.MORPH_OPEN, ker);
-    ker.delete(); gray.delete(); valid.delete();
-    return { mask, threshold: thr };
+    ker.delete();
+    let shadowCut = 0;
+    if (opts.shadowSnap !== false) {
+      // a second pass catches the stubs left where the shadow band turns a corner
+      for (let pass = 0; pass < 2; pass++) { const r = cutSoftShadows(cv, gray, mask, ppm); shadowCut += r; if (r < 5) break; }
+    }
+    gray.delete(); valid.delete();
+    return { mask, threshold: thr, shadowCut };
+  }
+
+  /**
+   * Cut soft cast shadows off blobs. An object's own edge is sharp; a shadow's outer edge is a
+   * slow ramp. Where a blob's outline is soft, look inward along the normal (up to 20 mm) for
+   * the sharp object edge, choosing one consistent edge along the outline by dynamic
+   * programming, and remove the band between. Works even when the contact shadow is nearly as
+   * dark as the object, where no threshold can separate them. Returns mm² removed.
+   */
+  function cutSoftShadows(cv, grayIn, mask, ppm) {
+    const g = new cv.Mat();
+    cv.GaussianBlur(grayIn, g, new cv.Size(0, 0), 0.2 * ppm);
+    const W = g.cols, H = g.rows, G = g.data, M = mask.data;
+    const at = (x, y) => {
+      if (x < 0 || y < 0 || x >= W - 1 || y >= H - 1) return 255;
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * W + x0;
+      return (G[i] * (1 - fx) + G[i + 1] * fx) * (1 - fy) + (G[i + W] * (1 - fx) + G[i + W + 1] * fx) * fy;
+    };
+    const inMask = (x, y) => { const xi = Math.round(x), yi = Math.round(y); return xi >= 0 && yi >= 0 && xi < W && yi < H && M[yi * W + xi] > 0; };
+    const contours = new cv.MatVector(), hier = new cv.Mat();
+    cv.findContours(mask, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_NONE);
+    const rem = cv.Mat.zeros(H, W, cv.CV_8UC1);
+    let any = false;
+    const K = Math.round(20 * ppm), step = 0.5 * ppm, LAM = 0.5;
+    for (let c = 0; c < contours.size(); c++) {
+      const ct = contours.get(c);
+      if (cv.contourArea(ct) < 150 * ppm * ppm) { ct.delete(); continue; }
+      const P = []; for (let i = 0; i < ct.data32S.length; i += 2) P.push([ct.data32S[i], ct.data32S[i + 1]]);
+      ct.delete();
+      // resample every 0.5 mm
+      const Q = []; let acc = 0;
+      for (let i = 0; i < P.length; i++) {
+        const a = P[i], b = P[(i + 1) % P.length], L = hypot(b[0] - a[0], b[1] - a[1]);
+        while (acc <= L) { const t = L ? acc / L : 0; Q.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]); acc += step; }
+        acc -= L;
+      }
+      const n = Q.length; if (n < 40) continue;
+      const w = 4, N = [];
+      for (let i = 0; i < n; i++) {
+        const a = Q[(i - w + n) % n], b = Q[(i + w) % n];
+        const tx = b[0] - a[0], ty = b[1] - a[1], l = hypot(tx, ty) || 1;
+        N.push([ty / l, -tx / l]);
+      }
+      let vote = 0;
+      for (let i = 0; i < n; i++) vote += inMask(Q[i][0] + 3 * N[i][0], Q[i][1] + 3 * N[i][1]) ? 1 : -1;
+      if (vote < 0) for (const v of N) { v[0] = -v[0]; v[1] = -v[1]; }
+      // inward edge strength d[i][s] (grey levels per mm, darker inward = positive)
+      const D = [], sharp = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        const [qx, qy] = Q[i], [nx, ny] = N[i];
+        const prof = new Float64Array(K + 3);
+        for (let s = -1; s <= K + 1; s++) prof[s + 1] = at(qx + s * nx, qy + s * ny);
+        const d = new Float64Array(K + 1);
+        let inside = true;
+        for (let s = 0; s <= K; s++) {
+          if (s > 2 && !inMask(qx + s * nx, qy + s * ny)) inside = false;
+          d[s] = inside ? (prof[s] - prof[s + 2]) / 2 * ppm : -1e9;
+        }
+        let m = -1e9; for (let s = 0; s <= ppm; s++) m = Math.max(m, d[s]);
+        sharp[i] = m; D.push(d);
+      }
+      const sorted = Array.from(sharp).sort((a, b) => a - b);
+      const ref = sorted[Math.floor(0.75 * (n - 1))];
+      const soft = Array.from(sharp, (v) => v < 0.25 * ref);
+      const i0 = soft.indexOf(false);
+      if (i0 < 0 || soft.filter(Boolean).length < 6) continue;
+      // DP over the outline (cut at a sharp point), L1 smoothness penalty LAM per px of offset change
+      const order = []; for (let j = 0; j < n; j++) order.push((i0 + j) % n);
+      const E = (i, s) => (soft[i] ? D[i][s] : (s === 0 ? 0 : -1e9));
+      let cost = new Float64Array(K + 1); for (let s = 0; s <= K; s++) cost[s] = -E(order[0], s);
+      const back = [];
+      for (let j = 1; j < n; j++) {
+        // min_p cost[p] + LAM|s-p| via forward/backward sweeps
+        const best = Float64Array.from(cost), arg = new Int32Array(K + 1);
+        for (let s = 0; s <= K; s++) arg[s] = s;
+        for (let s = 1; s <= K; s++) if (best[s - 1] + LAM < best[s]) { best[s] = best[s - 1] + LAM; arg[s] = arg[s - 1]; }
+        for (let s = K - 1; s >= 0; s--) if (best[s + 1] + LAM < best[s]) { best[s] = best[s + 1] + LAM; arg[s] = arg[s + 1]; }
+        const i = order[j];
+        for (let s = 0; s <= K; s++) best[s] -= E(i, s);
+        back.push(arg); cost = best;
+      }
+      const S = new Int32Array(n);
+      let kk = 0; for (let s = 1; s <= K; s++) if (cost[s] < cost[kk]) kk = s;
+      for (let j = n - 1; j >= 1; j--) { S[order[j]] = kk; kk = back[j - 1][kk]; }
+      S[order[0]] = kk;
+      const th = Math.max(1, Math.round(0.7 * ppm));
+      for (let i = 0; i < n; i++) {
+        if (!soft[i] || S[i] <= 1) continue;
+        const [qx, qy] = Q[i], [nx, ny] = N[i];
+        cv.line(rem, new cv.Point(Math.round(qx - 2 * nx), Math.round(qy - 2 * ny)),
+          new cv.Point(Math.round(qx + (S[i] - 1) * nx), Math.round(qy + (S[i] - 1) * ny)), new cv.Scalar(255), th);
+        any = true;
+      }
+    }
+    contours.delete(); hier.delete(); g.delete();
+    let removed = 0;
+    if (any) {
+      const before = cv.countNonZero(mask);
+      const notRem = new cv.Mat(); cv.bitwise_not(rem, notRem);
+      cv.bitwise_and(mask, notRem, mask);
+      // tidy the horns left where the shadow band turns a corner: open with 3 mm, but only near the cut
+      const k3 = Math.round(3 * ppm) | 1;
+      const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k3, k3));
+      const opened = new cv.Mat(); cv.morphologyEx(mask, opened, cv.MORPH_OPEN, ker);
+      const near = new cv.Mat(); cv.dilate(rem, near, ker);
+      const keep = new cv.Mat(); cv.bitwise_not(near, keep);
+      cv.bitwise_or(keep, opened, keep);
+      cv.bitwise_and(mask, keep, mask);
+      removed = (before - cv.countNonZero(mask)) / (ppm * ppm);
+      [notRem, ker, opened, near, keep].forEach((m) => m.delete());
+    }
+    rem.delete();
+    return removed;
   }
 
   /**
@@ -677,10 +786,10 @@
     gray.delete();
     const ppm = settings.ppm || 8;
     const top = warpTopDown(cv, rgba, sheet, geo, ppm);
-    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null, flatten: settings.flatten });
+    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null, flatten: settings.flatten, shadowSnap: settings.shadowSnap });
     if (settings.grabcutSeeds && settings.grabcutSeeds.length) {
       const m = grabcutRefine(cv, top, seg.mask, settings.grabcutSeeds, ppm);
-      seg.mask.delete(); seg = { mask: m, threshold: seg.threshold };
+      seg.mask.delete(); seg = { mask: m, threshold: seg.threshold, shadowCut: seg.shadowCut };
     }
     let raw = traceContours(cv, seg.mask, ppm, settings.minAreaMm2 ?? 150);
     // Drop blobs that touch a block's exclusion zone: that's the block's cast shadow or side,
@@ -694,7 +803,7 @@
         return !hit;
       });
     }
-    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, raw, droppedNearBlocks };
+    const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, shadowCut: seg.shadowCut, raw, droppedNearBlocks };
     res.tools = buildOutlines(ClipperLib, raw, blocks, settings);
     res.ms = Date.now() - t0;
     return res;

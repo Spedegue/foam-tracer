@@ -390,10 +390,8 @@ function runPipeline(threshold, label) {
   else q.push('<span class="warn">reference blocks not found: no height correction</span>');
   if (R.droppedNearBlocks) q.push(`ignored ${R.droppedNearBlocks} shape${R.droppedNearBlocks > 1 ? 's' : ''} touching a block (shadow): keep tools clear of the blocks`);
   if (R.sheet.pxPerMm < 3) q.push('<span class="warn">low resolution: zoom in or move closer</span>');
-  if (R.blocks.ok && R.blocks.heightHint) {
-    const [a, b] = R.blocks.heightHint;
-    q.push(`<span class="warn">block heights don't match: either block ${a.id} is really ~${a.implied.toFixed(1)} mm (entered ${a.entered}), or block ${b.id} is really ~${b.implied.toFixed(1)} mm (entered ${b.entered}). Measure them and update the settings.</span>`);
-  } else if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check each sits centred on its footprint</span>');
+  if (R.shadowCut > 20) q.push(`trimmed ${Math.round(R.shadowCut)} mm² of cast shadow`);
+  if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check each sits centred on its footprint</span>');
   $('qualityNote').innerHTML = q.join(' · ');
   $('reviewInfo').textContent = `${R.label} · ${Math.round(performance.now() - t0)} ms`;
   status('Ready');
