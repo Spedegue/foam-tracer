@@ -963,14 +963,30 @@
    * matching dimension agrees best. Returns [{T, resid, j, height}] per first-scan tool.
    */
   function sideScanThickness(raw2, blocks2, dims1) {
+    // Work on the outline's extremes along its own rectangle axes: on each side, if the point
+    // below the lens lies beyond that side, the side wall faces the camera and the outline there
+    // is the base edge (keep it); otherwise it is the top edge (pull it toward C by (D-H)/D).
+    // Extremes only, so concave shapes (C-profiles, recesses) can't skew it.
+    const ext = (c, H) => {
+      const r = rectDims(c), ux = Math.cos(r.angle), uy = Math.sin(r.angle);
+      const axes = [[ux, uy], [-uy, ux]];
+      const ok = blocks2 && blocks2.ok, f = ok ? (blocks2.D - H) / blocks2.D : 1;
+      return axes.map(([ax, ay]) => {
+        let lo = Infinity, hi = -Infinity;
+        for (const q of c) { const v = q[0] * ax + q[1] * ay; lo = Math.min(lo, v); hi = Math.max(hi, v); }
+        if (!ok) return hi - lo;
+        const cc = blocks2.C[0] * ax + blocks2.C[1] * ay;
+        const lo2 = cc < lo ? lo : cc + (lo - cc) * f, hi2 = cc > hi ? hi : cc + (hi - cc) * f;
+        return hi2 - lo2;
+      });
+    };
     const cand = raw2.map((c) => smoothClosed(c, 3));
     return dims1.map(({ w, l }) => {
       let best = null;
       cand.forEach((sm, j) => {
         for (const [H, known] of [[w, l], [l, w]]) {
-          const corr = blocks2 && blocks2.ok ? correctParallax(sm, blocks2.C, blocks2.D, 'flat', H) : sm;
-          const r = rectDims(corr);
-          for (const [match, other] of [[r.l, r.w], [r.w, r.l]]) {
+          const [a, b] = ext(sm, H);
+          for (const [match, other] of [[a, b], [b, a]]) {
             const resid = Math.abs(match - known) / known;
             if (other > known * 1.05 && other > H * 1.05) continue; // thickness is not the largest dimension
             if (!best || resid < best.resid) best = { T: Math.round(other * 10) / 10, resid, j, height: H };
