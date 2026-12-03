@@ -16,7 +16,7 @@ const names = process.argv.slice(4);
     const [w, h] = JSON.parse(fs.readFileSync(path.join(dir, name + '.size.json')));
     const rgba = new cv.Mat(h, w, cv.CV_8UC4); rgba.data.set(raw);
     // match each traced contour to a truth tool by centroid distance, using its preset/thickness
-    const settings = { heights: truth.block_heights, ppm: 8, clearanceMm: 0, simplifyMm: 0.3, tools: [] };
+    const settings = { flatten: process.env.FLATTEN !== '0', heights: truth.block_heights, ppm: 8, clearanceMm: 0, simplifyMm: 0.3, tools: [] };
     let res = Core.processStill(cv, ClipperLib, rgba, geo, settings, det);
     if (!res.ok) { console.log(name, 'FAILED', res.reason); continue; }
     const cen = p => [p.reduce((s, q) => s + q[0], 0) / p.length, p.reduce((s, q) => s + q[1], 0) / p.length];

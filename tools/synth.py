@@ -56,7 +56,7 @@ def marker_img(mid, size_px):
     return cv2.aruco.generateImageMarker(d, mid, size_px)
 
 
-def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0, swap=False):
+def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0, swap=False, light=None):
     rng = np.random.default_rng(seed)
     img = np.full((IMG_H, IMG_W), 95, np.uint8)  # table
     sheet = cv2.imread(str(sheet_png), cv2.IMREAD_GRAYSCALE)
@@ -101,6 +101,14 @@ def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0
         tm = cv2.warpPerspective(np.full_like(top, 255), Ht, (IMG_W, IMG_H), flags=cv2.INTER_NEAREST)
         img[tm > 0] = tw[tm > 0]
 
+    if light:
+        # uneven lighting: linear falloff across the frame plus a broad soft shadow (phone/person)
+        yy, xx = np.mgrid[0:IMG_H, 0:IMG_W].astype(np.float32)
+        gain = 1.0 - light["gradient"] * (xx / IMG_W)
+        cx, cy, r = light["shadow"]
+        d = np.hypot(xx - cx, yy - cy) / r
+        gain *= 1.0 - light["shadow_depth"] * np.clip(1.5 - d, 0, 1)
+        img = np.clip(img.astype(np.float32) * gain, 0, 255).astype(np.uint8)
     img = cv2.GaussianBlur(img, (0, 0), 1.2)
     img = np.clip(img + rng.normal(0, 3, img.shape), 0, 255).astype(np.uint8)
     return img
@@ -170,6 +178,10 @@ def scenarios(geo):
     yield "blocks_swapped", Cam([mx + 20, my - 10, 800], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx, my, L=160, ang=95).tolist()),
     ], {4: 50.0, 5: 47.0}, {}, True
+    yield "uneven_light", Cam([mx + 30, my, 750], yaw=90), [
+        dict(kind="prism", thickness=10, outline=spanner(mx - 15, my, L=170, ang=85).tolist()),
+        dict(kind="rod", thickness=25, p0=[mx + 35, my - 70], p1=[mx + 35, my + 60], gray=140),
+    ], H, {}, False, dict(gradient=0.35, shadow=(1600, 1300, 450), shadow_depth=0.45)
 
 
 def main():
@@ -180,7 +192,8 @@ def main():
     for name, cam, tools, heights, offs, *rest in scenarios(geo):
         if only and name not in only:
             continue
-        img = render(geo, sheet_png, cam, tools, heights, offs, swap=bool(rest and rest[0]))
+        img = render(geo, sheet_png, cam, tools, heights, offs, swap=bool(rest and rest[0]),
+                     light=rest[1] if len(rest) > 1 else None)
         cv2.imwrite(str(out / f"{name}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
         truth = dict(
             camera_pos=cam.pos.tolist(),

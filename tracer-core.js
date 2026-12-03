@@ -250,18 +250,97 @@
    * blocks are forced to background.
    * opts: {threshold: 0-255 | null for Otsu, ppm, closeMm}
    */
+  /**
+   * Shading-corrected "darkness" image: for every pixel, min over R,G,B of (pixel / paper there),
+   * scaled so clean paper reads ~200. The paper's brightness is modelled per channel as a smooth
+   * cubic surface fitted robustly to the background, which removes lighting gradients and broad
+   * shadows; using the darkest channel also picks up coloured objects that are bright overall.
+   */
+  function normalisedDarkness(cv, topRGBA, valid, ppm) {
+    const f = 1 / ppm; // fit at ~1 px/mm
+    const small = new cv.Mat(), vs = new cv.Mat();
+    cv.resize(topRGBA, small, new cv.Size(0, 0), f, f, cv.INTER_AREA);
+    cv.resize(valid, vs, new cv.Size(small.cols, small.rows), 0, 0, cv.INTER_NEAREST);
+    const W = small.cols, H = small.rows, d = small.data, v = vs.data;
+    const terms = (x, y) => { const u = 2 * x / W - 1, w = 2 * y / H - 1; return [1, u, w, u * u, u * w, w * w, u * u * u, u * u * w, u * w * w, w * w * w]; };
+    const NT = 10;
+    // start from the brighter half of the valid pixels (paper), then refine
+    const lum = [];
+    for (let i = 0; i < W * H; i++) if (v[i]) lum.push(d[4 * i] + d[4 * i + 1] + d[4 * i + 2]);
+    lum.sort((a, b) => a - b);
+    const lumMed = lum.length ? lum[lum.length >> 1] : 0;
+    let use = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) use[i] = v[i] && (d[4 * i] + d[4 * i + 1] + d[4 * i + 2]) >= lumMed ? 1 : 0;
+    let coef = [null, null, null];
+    for (let it = 0; it < 5; it++) {
+      for (let c = 0; c < 3; c++) {
+        const A = new Float64Array(NT * NT), b = new Float64Array(NT);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const i = y * W + x; if (!use[i]) continue;
+          const t = terms(x, y), val = d[4 * i + c];
+          for (let a = 0; a < NT; a++) { b[a] += t[a] * val; for (let k = a; k < NT; k++) A[a * NT + k] += t[a] * t[k]; }
+        }
+        for (let a = 0; a < NT; a++) { for (let k = 0; k < a; k++) A[a * NT + k] = A[k * NT + a]; A[a * NT + a] += 1e-6; }
+        coef[c] = solveLinear(A, b, NT);
+      }
+      const evalBg = (x, y, c) => { const t = terms(x, y); let s = 0; for (let a = 0; a < NT; a++) s += coef[c][a] * t[a]; return Math.max(s, 1); };
+      // keep pixels that look like paper under the current model
+      const next = new Uint8Array(W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x; if (!v[i]) continue;
+        let m = Infinity; for (let c = 0; c < 3; c++) m = Math.min(m, d[4 * i + c] / evalBg(x, y, c));
+        next[i] = m > 0.9 && m < 1.15 ? 1 : 0;
+      }
+      use = next;
+    }
+    // background per channel at full resolution
+    const bgSmall = new cv.Mat(H, W, cv.CV_32FC3);
+    const bd = bgSmall.data32F;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const t = terms(x + 0.5, y + 0.5);
+      for (let c = 0; c < 3; c++) { let s = 0; for (let a = 0; a < NT; a++) s += coef[c][a] * t[a]; bd[3 * (y * W + x) + c] = Math.max(s, 1); }
+    }
+    const bg = new cv.Mat();
+    cv.resize(bgSmall, bg, new cv.Size(topRGBA.cols, topRGBA.rows), 0, 0, cv.INTER_LINEAR);
+    const out = new cv.Mat(topRGBA.rows, topRGBA.cols, cv.CV_8UC1);
+    const td = topRGBA.data, gd = bg.data32F, od = out.data;
+    for (let i = 0, n = topRGBA.rows * topRGBA.cols; i < n; i++) {
+      const m = Math.min(td[4 * i] / gd[3 * i], td[4 * i + 1] / gd[3 * i + 1], td[4 * i + 2] / gd[3 * i + 2]);
+      od[i] = Math.max(0, Math.min(255, Math.round(200 * m)));
+    }
+    [small, vs, bgSmall, bg].forEach((m) => m.delete());
+    return out;
+  }
+
+  function solveLinear(A, b, n) {
+    const M = Array.from({ length: n }, (_, r) => Array.from({ length: n + 1 }, (_, c) => (c < n ? A[r * n + c] : b[r])));
+    for (let c = 0; c < n; c++) {
+      let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+      [M[c], M[p]] = [M[p], M[c]];
+      const piv = M[c][c] || 1e-12;
+      for (let r = 0; r < n; r++) if (r !== c) { const k = M[r][c] / piv; for (let k2 = c; k2 <= n; k2++) M[r][k2] -= k * M[c][k2]; }
+    }
+    return M.map((row, r) => row[n] / (row[r] || 1e-12));
+  }
+
+  /**
+   * Binary mask (255 = tool) of the top-down image. Pixels outside the work area and under the
+   * blocks are forced to background.
+   * opts: {threshold: 0-255 on the shading-corrected image (paper ~200) | null for auto, ppm, closeMm, flatten}
+   */
   function segment(cv, topRGBA, geo, blocks, opts) {
     const ppm = opts.ppm;
-    const gray = new cv.Mat();
-    cv.cvtColor(topRGBA, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, gray, new cv.Size(0, 0), Math.max(0.6, 0.15 * ppm));
-    const valid = cv.Mat.zeros(gray.rows, gray.cols, cv.CV_8UC1);
+    const valid = cv.Mat.zeros(topRGBA.rows, topRGBA.cols, cv.CV_8UC1);
     const w = geo.work_area;
     cv.rectangle(valid, new cv.Point(Math.round(w.x0 * ppm), Math.round(w.y0 * ppm)),
       new cv.Point(Math.round(w.x1 * ppm), Math.round(w.y1 * ppm)), new cv.Scalar(255), -1);
     if (blocks && blocks.ok) {
       for (const poly of blockShadowPolys(geo, blocks)) fillPoly(cv, valid, poly, ppm, 0);
     }
+    let gray;
+    if (opts.flatten === false) { gray = new cv.Mat(); cv.cvtColor(topRGBA, gray, cv.COLOR_RGBA2GRAY); }
+    else gray = normalisedDarkness(cv, topRGBA, valid, ppm);
+    cv.GaussianBlur(gray, gray, new cv.Size(0, 0), Math.max(0.6, 0.15 * ppm));
     // Otsu over the valid region only
     let thr = opts.threshold;
     if (thr == null) thr = otsu(gray, valid);
@@ -523,7 +602,7 @@
     gray.delete();
     const ppm = settings.ppm || 8;
     const top = warpTopDown(cv, rgba, sheet, geo, ppm);
-    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null });
+    let seg = segment(cv, top, geo, blocks, { ppm, threshold: settings.threshold ?? null, flatten: settings.flatten });
     if (settings.grabcutSeeds && settings.grabcutSeeds.length) {
       const m = grabcutRefine(cv, top, seg.mask, settings.grabcutSeeds, ppm);
       seg.mask.delete(); seg = { mask: m, threshold: seg.threshold };
