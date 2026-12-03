@@ -76,27 +76,27 @@
       <label>Sheet <select id="paper"><option>A4</option><option>A3</option></select></label>
       <a id="sheetLink" href="#" class="dim">print sheet (PDF)</a>
     </div>
-    <div class="row">
-      <label>Block "4" height <input type="number" id="h4" step="0.01"> mm</label>
-      <label>Block "5" height <input type="number" id="h5" step="0.01"> mm</label>
-    </div>
-    <div class="row">
-      <label>Block width <input type="number" id="blockW" step="1"> mm</label>
-      <label>Top markers <select id="topKind"><option value="printed">3D printed</option><option value="paper">Paper, glued</option></select></label>
-      <label>Blocks used <select id="minBlocks"><option value="2">2</option><option value="1">1</option></select></label>
-    </div>
-    <div class="row">
-      <label>150 mm bar measured <input type="number" id="barH" step="0.1"> mm</label>
-      <label>100 mm bar measured <input type="number" id="barV" step="0.1"> mm</label>
-    </div>
-    <p class="dim">The number is engraved on the side of each block. Either block can go on either footprint. Measure the blocks and both check bars once with calipers. The bars correct for a sheet that printed slightly off-size.</p>
+    <p class="dim">Put the two reference blocks (50 mm, from the kit) on their footprints; either block can go on either footprint.</p>
+    <details>
+      <summary class="dim">Advanced: kit calibration (not needed with the standard kit)</summary>
+      <div class="row">
+        <label>Block width <input type="number" id="blockW" step="1"> mm</label>
+        <label>Top markers <select id="topKind"><option value="printed">3D printed</option><option value="paper">Paper, glued</option></select></label>
+        <label>Blocks used <select id="minBlocks"><option value="2">2</option><option value="1">1</option></select></label>
+      </div>
+      <div class="row">
+        <label>150 mm bar measured <input type="number" id="barH" step="0.1"> mm</label>
+        <label>100 mm bar measured <input type="number" id="barV" step="0.1"> mm</label>
+      </div>
+      <p class="dim">Only if your printer scales pages: measure the two check bars on the printed sheet. Leave at 150 / 100 otherwise.</p>
+    </details>
   </div>
 
   <div class="card">
     <h2>Defaults</h2>
     <div class="row">
       <label>Tool shape <select id="defPreset"><option value="flat">Flat / boxy</option><option value="rounded">Rounded</option><option value="none">No correction</option></select></label>
-      <label>Fallback thickness <input type="number" id="defT" step="1"> mm</label>
+
     </div>
     <div class="row">
       <label>Clearance <input type="number" id="clearance" step="0.5"> mm</label>
@@ -115,6 +115,7 @@
       </div>
       <div class="row">
         <label>Side-view tip (tool off-centre, for automatic thickness) <select id="needSideView"><option value="yes">Show tip</option><option value="no">Off</option></select></label>
+        <label>Manual thickness override <select id="manualT"><option value="hidden">Hidden</option><option value="shown">Shown</option></select></label>
       </div>
     </details>
   </div>
@@ -158,6 +159,11 @@
   <div class="card">
     <h2>Tools</h2>
     <div id="toolList"></div>
+    <div class="row" id="sideRow">
+      <button id="btnSide" class="primary">Add side scan</button>
+      <label class="dim" style="cursor:pointer"><input type="file" id="fileSide" accept="image/*" capture="environment" hidden><span style="text-decoration:underline">side photo from file</span></label>
+      <span class="dim" id="sideNote">Measures thickness: lay or stand each tool on its side on the sheet and scan again.</span>
+    </div>
   </div>
   <div class="row">
     <label>Clearance <input type="number" id="clearance2" step="0.5"> mm</label>
@@ -179,9 +185,9 @@ let cv = null, detector = null;
 const geos = {};
 
 // ------------------------------------------------------------------ settings
-const DEFAULTS = { paper: 'A4', h4: 50, h5: 50, barH: 150, barV: 100, defPreset: 'flat', defT: 10, clearance: 2, notchD: 28,
-  maxTilt: 5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4, needSideView: 'yes' };
-const NUM = new Set(['blockW', 'minBlocks', 'h4', 'h5', 'barH', 'barV', 'defT', 'clearance', 'notchD', 'maxTilt', 'minDist', 'maxDist', 'minSharp', 'holdMs', 'minMarkers']);
+const DEFAULTS = { paper: 'A4', barH: 150, barV: 100, defPreset: 'flat', defT: 10, clearance: 2, notchD: 28,
+  maxTilt: 5, minDist: 500, blockW: 32, topKind: 'printed', minBlocks: 2, maxDist: 1200, minSharp: 150, holdMs: 500, minMarkers: 4, needSideView: 'yes', manualT: 'hidden' };
+const NUM = new Set(['blockW', 'minBlocks', 'barH', 'barV', 'defT', 'clearance', 'notchD', 'maxTilt', 'minDist', 'maxDist', 'minSharp', 'holdMs', 'minMarkers']);
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('foamTracer.settings') || '{}')); } catch (e) {}
 if (S.maxTilt === 3.5) S.maxTilt = 5; // old default (the height model is exact at any tilt; 5° keeps the photo sharp edge to edge)
@@ -194,7 +200,8 @@ function save() { try { localStorage.setItem('foamTracer.settings', JSON.stringi
 function updateSheetLink() { $('sheetLink').href = `foam_tracer_sheet_${S.paper}.pdf`; }
 updateSheetLink();
 const geo = () => Core.scaledGeometry(geos[S.paper], S.barH, S.barV, { paperTops: S.topKind === 'paper', blockSize: S.blockW });
-const heights = () => ({ 4: S.h4, 5: S.h5 });
+const BLOCK_H = 50; // the kit's reference blocks are a fixed 50 mm
+const heights = () => ({ 4: BLOCK_H, 5: BLOCK_H });
 const status = (t) => { $('status').textContent = t; };
 function show(id) { document.querySelectorAll('.screen').forEach((s) => s.classList.toggle('active', s.id === id)); }
 
@@ -229,9 +236,10 @@ let stream = null, track = null, liveTimer = null, goodSince = 0, capturing = fa
 const work = document.createElement('canvas');
 
 $('btnScan').onclick = startScan;
-$('btnCancel').onclick = stopScan;
+$('btnCancel').onclick = () => { stopScan(); if (sideMode) { sideMode = false; show('review'); } };
 $('btnShoot').onclick = () => capture(true);
 
+let sideMode = false; // the next capture is a side scan for the tools on the review screen
 async function startScan() {
   show('scan');
   try {
@@ -320,7 +328,7 @@ function drawChecks(r) {
   if (!bad) {
     if (r.checks.view && !r.checks.view.ok) {
       // advisory only: capture still goes ahead
-      g.innerHTML = 'Tip: tool is right under the lens<small>for automatic thickness, put the tool off to one side of the sheet (keep the phone level over the middle). Or capture anyway and type the thickness.</small>';
+      g.innerHTML = 'Tip: tool is right under the lens<small>for automatic thickness, put the tool off to one side of the sheet (keep the phone level over the middle). Or capture anyway and add a side scan afterwards.</small>';
       g.classList.add('tip'); g.style.display = 'block';
     } else g.style.display = 'none';
     return;
@@ -487,6 +495,7 @@ let lastPhotoCanvas = null; // the captured still, so it can be saved for debugg
 
 async function processBitmap(bmp, label) {
   if (!cv) return;
+  if (sideMode) { sideMode = false; return processSide(bmp); }
   status('Processing…');
   show('review');
   await new Promise((r) => setTimeout(r, 30));
@@ -523,20 +532,23 @@ function runPipeline(threshold, label) {
   status('Ready');
 }
 
-// Thickness used for a tool: what the user typed, else the one-photo measurement, else the default.
+// Thickness used for a tool, in order: manual override (advanced), side scan, round tool's width,
+// side walls seen in the first photo. Without any of those it still needs a side scan.
 function effThickness(i) {
   const t = toolSettings[i];
-  if (t.thickness != null && !isNaN(t.thickness)) return { T: t.thickness, src: 'manual' };
-  if (t.preset === 'rounded') return { T: S.defT, src: 'default', reason: 'automatic measurement is for flat/boxy tools only; enter the diameter' };
-  if (t.preset === 'none') return { T: 0, src: 'manual' };
+  if (t.preset === 'none') return { T: 0, src: 'none' };
+  if (S.manualT === 'shown' && t.thickness != null && !isNaN(t.thickness)) return { T: t.thickness, src: 'manual' };
+  if (t.sideT != null) return { T: t.sideT, src: 'side' };
+  if (t.preset === 'rounded') return { T: Core.roundedThickness(R.raw[i], R.blocks), src: 'round' };
   const a = R.thick && R.thick[i];
-  if (a && a.T != null) return { T: a.T, src: 'auto' };
-  return { T: S.defT, src: 'default', reason: a ? a.reason : '' };
+  if (a && a.T != null) return { T: a.T, src: 'walls' };
+  return { T: S.defT, src: 'needed' };
 }
 function rebuild() {
+  if (!R || !R.ok) return;
   const eff = toolSettings.map((t, i) => Object.assign({}, t, { thickness: effThickness(i).T }));
   R.tools = Core.buildOutlines(ClipperLib, R.raw, R.blocks, { ppm: R.ppm, clearanceMm: S.clearance, simplifyMm: 0.3, tools: eff });
-  renderToolList(); drawReview();
+  renderToolList(); updateSideRow(); drawReview();
 }
 
 function renderToolList() {
@@ -546,7 +558,7 @@ function renderToolList() {
     const bb = bboxOf(R.tools[i].outline);
     row.innerHTML = `<div><span class="swatch" style="background:${COLORS[i % COLORS.length]}"></span><input value="${t.name}" data-k="name" style="width:9em"> <span class="dim">${(bb.x1 - bb.x0).toFixed(1)} × ${(bb.y1 - bb.y0).toFixed(1)} mm</span></div>
       <select data-k="preset"><option value="flat">Flat/boxy</option><option value="rounded">Rounded</option><option value="none">No corr.</option></select>
-      <label><input type="number" data-k="thickness" step="0.5" placeholder="auto" value="${t.thickness ?? ''}" style="width:5em"> mm</label>
+      ${S.manualT === 'shown' ? `<label><input type="number" data-k="thickness" step="0.5" placeholder="auto" value="${t.thickness ?? ''}" style="width:5em"> mm</label>` : '<span></span>'}
       <div class="dim" style="grid-column:1/-1">${thickNote(i)}</div>`;
     row.querySelector('select').value = t.preset;
     row.querySelectorAll('[data-k]').forEach((el) => el.addEventListener('change', () => {
@@ -560,9 +572,17 @@ function renderToolList() {
 }
 function thickNote(i) {
   const e = effThickness(i);
-  if (e.src === 'manual') return `Thickness ${e.T} mm (entered; clear the box to measure it automatically)`;
-  if (e.src === 'auto') return `Thickness measured from the photo: <b>${e.T.toFixed(0)} mm</b> (type a value to override)`;
-  return `<span class="warn">Thickness not measured${e.reason ? ': ' + e.reason : ''}. Using ${e.T} mm; type the real value, or rescan with the lens off to one side of the tool.</span>`;
+  const v = `<b>${e.T.toFixed(0)} mm</b>`;
+  if (e.src === 'manual') return `Thickness ${v} (typed override)`;
+  if (e.src === 'side') return `Thickness ${v}, from the side scan`;
+  if (e.src === 'round') return `Thickness ${v}, the round tool's width`;
+  if (e.src === 'walls') return `Thickness ${v}, read from its side walls`;
+  if (e.src === 'none') return 'No height correction';
+  return `<span class="warn">Thickness needed: tap <b>Add side scan</b> below.</span>`;
+}
+function updateSideRow() {
+  const need = toolSettings.some((_, i) => effThickness(i).src === 'needed');
+  $('btnSide').classList.toggle('primary', need);
 }
 const bboxOf = (p) => p.reduce((b, [x, y]) => ({ x0: Math.min(b.x0, x), y0: Math.min(b.y0, y), x1: Math.max(b.x1, x), y1: Math.max(b.y1, y) }), { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 });
 
@@ -631,6 +651,41 @@ $('thr').onchange = () => runPipeline(parseInt($('thr').value, 10));
 $('btnAutoThr').onclick = () => { seeds = []; runPipeline(null); };
 $('clearance2').onchange = () => { S.clearance = parseFloat($('clearance2').value); $('clearance').value = S.clearance; save(); rebuild(); };
 $('btnBack').onclick = () => show('home');
+$('btnSide').onclick = () => { if (!R || !R.ok) return; sideMode = true; startScan(); };
+$('fileSide').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const bmp = await createImageBitmap(f); e.target.value = '';
+  await processSide(bmp);
+};
+
+// Side scan: every tool now lies/stands on its side. Its height there is one of its first-scan
+// footprint dimensions and its new footprint gives the thickness. The first scan's footprint
+// depends a little on the thickness, so iterate a few times.
+async function processSide(bmp) {
+  show('review'); status('Measuring thickness…');
+  await new Promise((r) => setTimeout(r, 30));
+  const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
+  const m = cv.matFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+  const r2 = Core.processStill(cv, ClipperLib, m, geo(), { heights: heights(), ppm: 8, minAreaMm2: 150, tools: [] }, detector);
+  m.delete();
+  if (!r2.ok) { $('sideNote').innerHTML = `<span class="err">Side scan: could not read the sheet (${r2.reason}). Try again.</span>`; status('Ready'); return; }
+  r2.top.delete(); r2.mask.delete();
+  const idx = toolSettings.map((t, i) => i).filter((i) => toolSettings[i].preset !== 'none');
+  let T = idx.map((i) => { const e = effThickness(i); return e.src === 'needed' ? 20 : e.T; });
+  let res = [];
+  for (let it = 0; it < 4; it++) {
+    const outl = Core.buildOutlines(ClipperLib, idx.map((i) => R.raw[i]), R.blocks, { ppm: R.ppm, clearanceMm: 0, tools: idx.map((i, k) => ({ preset: toolSettings[i].preset === 'rounded' ? 'rounded' : 'flat', thickness: T[k] })) });
+    res = Core.sideScanThickness(r2.raw, r2.blocks, outl.map((o) => Core.rectDims(o.outline)));
+    T = res.map((r, k) => r.T ?? T[k]);
+  }
+  let got = 0;
+  idx.forEach((i, k) => { if (res[k].T != null) { toolSettings[i].sideT = res[k].T; got++; } });
+  $('sideNote').innerHTML = got === idx.length
+    ? `Side scan read ${got} thickness${got > 1 ? 'es' : ''}.`
+    : `<span class="warn">Side scan matched ${got} of ${idx.length} tools. Make sure every tool is on its side and fully on the sheet, then scan again.</span>`;
+  rebuild(); status('Ready');
+}
 
 function exportItems() { return R.tools.map((t, i) => ({ name: toolSettings[i].name, polys: t.cut })); }
 function download(name, text, type) {

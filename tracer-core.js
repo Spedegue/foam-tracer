@@ -931,6 +931,56 @@
       reason: ok ? '' : 'side wall edge not clear', scores };
   }
 
+  /** Minimum-area bounding rectangle (rotating calipers on the hull): {w (short), l (long), angle}. */
+  function rectDims(poly) {
+    const h = convexHull(poly);
+    let best = null;
+    for (let i = 0; i < h.length; i++) {
+      const a = h[i], b = h[(i + 1) % h.length];
+      const L = hypot(b[0] - a[0], b[1] - a[1]); if (L < 1e-9) continue;
+      const ux = (b[0] - a[0]) / L, uy = (b[1] - a[1]) / L;
+      let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+      for (const q of h) { const u = q[0] * ux + q[1] * uy, v = -q[0] * uy + q[1] * ux; u0 = Math.min(u0, u); u1 = Math.max(u1, u); v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+      const A = (u1 - u0) * (v1 - v0);
+      if (!best || A < best.A) best = { A, d1: u1 - u0, d2: v1 - v0, angle: Math.atan2(uy, ux) };
+    }
+    return best ? { w: Math.min(best.d1, best.d2), l: Math.max(best.d1, best.d2), angle: best.angle } : { w: 0, l: 0, angle: 0 };
+  }
+
+  /** Round tools: thickness = diameter = the corrected outline's short width (a few fixed-point steps). */
+  function roundedThickness(raw, blocks) {
+    const sm = smoothClosed(raw, 3);
+    let T = rectDims(sm).w;
+    if (blocks && blocks.ok) for (let k = 0; k < 4; k++) T = rectDims(correctParallax(sm, blocks.C, blocks.D, 'rounded', T)).w;
+    return T;
+  }
+
+  /**
+   * Side scan: the user lays/stands each tool on its side and scans again. In that photo the tool's
+   * height is one of its first-scan footprint dimensions, and its new footprint is the other one
+   * by the thickness. For every first-scan tool (dims1[i] = {w, l}) try each second-scan outline
+   * and both ways it can be standing, correct for that height, and keep the reading whose
+   * matching dimension agrees best. Returns [{T, resid, j, height}] per first-scan tool.
+   */
+  function sideScanThickness(raw2, blocks2, dims1) {
+    const cand = raw2.map((c) => smoothClosed(c, 3));
+    return dims1.map(({ w, l }) => {
+      let best = null;
+      cand.forEach((sm, j) => {
+        for (const [H, known] of [[w, l], [l, w]]) {
+          const corr = blocks2 && blocks2.ok ? correctParallax(sm, blocks2.C, blocks2.D, 'flat', H) : sm;
+          const r = rectDims(corr);
+          for (const [match, other] of [[r.l, r.w], [r.w, r.l]]) {
+            const resid = Math.abs(match - known) / known;
+            if (other > known * 1.05 && other > H * 1.05) continue; // thickness is not the largest dimension
+            if (!best || resid < best.resid) best = { T: Math.round(other * 10) / 10, resid, j, height: H };
+          }
+        }
+      });
+      return best && best.resid < 0.08 ? best : { T: null, resid: best ? best.resid : null };
+    });
+  }
+
   function buildOutlines(ClipperLib, raw, blocks, settings) {
     const ppm = settings.ppm || 8;
     return raw.map((c, i) => {
@@ -1028,7 +1078,7 @@
   return {
     liveCheck,
     applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
-    warpTopDown, segment, grabcutRefine, estimateThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    warpTopDown, segment, grabcutRefine, estimateThickness, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
     offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
   };
 });

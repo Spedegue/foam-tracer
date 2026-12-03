@@ -4,7 +4,8 @@
   "description": "Phone web app: photo of tools on a reference sheet -> mm-accurate SVG/DXF for laser-cut foam inserts",
   "scripts": {
     "synth": "python3 tools/synth.py geometry_A4.json sheets/sheet_A4_10ppm.png tests/synth && python3 tests/to_rgba.py tests/synth",
-    "test": "node tests/run_synth.js tests/synth geometry_A4.json straight_1m offset_tilt_0p7m close_0p45m_thick block_misplaced_1mm box_walls_offset spanner_walls box_overhead"
+    "test": "node tests/run_synth.js tests/synth geometry_A4.json straight_1m offset_tilt_0p7m close_0p45m_thick block_misplaced_1mm box_walls_offset spanner_walls box_overhead",
+    "test:side": "node tests/side_scan.js tests/synth/box_overhead.rgba tests/synth/box_side.rgba"
   },
   "devDependencies": {
     "@techstark/opencv-js": "5.0.0-release.1",

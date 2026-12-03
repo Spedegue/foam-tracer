@@ -203,6 +203,10 @@ def scenarios(geo):
     yield "spanner_walls", Cam([mx + 50, my + 10, 650], yaw=90), [
         dict(kind="prism", thickness=9, outline=spanner(mx - 20, my, L=160, ang=85).tolist(), gray=150, wall_gray=95),
     ], H, {}
+    side = [[mx - 22.4, my - 41.4], [mx + 22.4, my - 41.4], [mx + 22.4, my + 41.4], [mx - 22.4, my + 41.4]]
+    yield "box_side", Cam([mx + 5, my - 10, 640], yaw=90), [
+        dict(kind="prism", thickness=82.8, outline=side, gray=75, wall_gray=40, shadow=(2, -14, 0.5)),
+    ], H, {}
     yield "box_overhead", Cam([mx, my, 620], yaw=90), [
         dict(kind="prism", thickness=44.8, outline=box, gray=75, wall_gray=35),
     ], H, {}
