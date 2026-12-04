@@ -414,11 +414,17 @@
     cv.Canny(g, e, 20, 50);
     cv.bitwise_and(e, valid, e);
     const k3 = cv.Mat.ones(3, 3, cv.CV_8U);
-    cv.dilate(e, e, k3);
+    // Thicken the edges a little so small breaks close, fill what they enclose, then shrink back
+    // by the same amount so the outline sits on the real edge again. (Thickening by more than
+    // this lets a box's dark side wall and shadow creep in.)
+    const r = Math.max(1, Math.round(0.25 * ppm));
+    const kr = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(2 * r + 1, 2 * r + 1));
+    cv.dilate(e, e, kr);
     // u = blobs plus edges, with everything they enclose filled in, minus the blobs themselves
     const u = new cv.Mat();
     cv.bitwise_or(mask, e, u);
     fillHoles(cv, u);
+    cv.erode(u, u, kr);
     const notMask = new cv.Mat();
     cv.bitwise_not(mask, notMask);
     cv.bitwise_and(u, notMask, u);
@@ -429,7 +435,8 @@
     const mu = new cv.Mat(), mu2 = new cv.Mat();
     cv.blur(gf, mu, new cv.Size(kw, kw)); cv.blur(g2, mu2, new cv.Size(kw, kw));
     // local paper brightness: average of the bare paper around, over ~15 mm
-    const pm = new cv.Mat(); cv.bitwise_or(mask, e, pm); cv.bitwise_not(pm, pm); cv.bitwise_and(pm, valid, pm);
+    // (the candidate area itself is left out: a grey blade must not drag the paper level down)
+    const pm = new cv.Mat(); cv.bitwise_or(mask, e, pm); cv.bitwise_or(pm, u, pm); cv.bitwise_not(pm, pm); cv.bitwise_and(pm, valid, pm);
     const pf = new cv.Mat(); pm.convertTo(pf, cv.CV_32F, 1 / 255);
     const gp = new cv.Mat(); cv.multiply(gf, pf, gp);
     const kp = new cv.Size(Math.round(15 * ppm) | 1, Math.round(15 * ppm) | 1);
@@ -453,15 +460,25 @@
     const labels = new cv.Mat();
     const nl = cv.connectedComponents(u, labels, 8, cv.CV_32S);
     const L = labels.data32S, D = dm.data;
-    const sum = new Float64Array(nl), cnt = new Uint32Array(nl), touch = new Uint8Array(nl);
+    const sum = new Float64Array(nl), off = new Float64Array(nl), cnt = new Uint32Array(nl), touch = new Uint8Array(nl);
     for (let i = 0; i < L.length; i++) {
       const l = L[i]; if (!l) continue;
       sum[l] += sdAt(i); cnt[l]++;
+      if (PF[i] >= 0.05) off[l] += Math.abs(GP[i] / PF[i] - G[i]);
       if (D[i]) touch[l] = 1;
     }
+    // a smooth part has only its colour to go on, like a dark wall or shadow strip along a tool's
+    // side: it must also be broad (over ~5 mm across) to count
+    const wide = new Uint8Array(nl);
+    const k5 = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(Math.round(5 * ppm) | 1, Math.round(5 * ppm) | 1));
+    const ue = new cv.Mat(); cv.erode(u, ue, k5);
+    const UE = ue.data;
+    for (let i = 0; i < L.length; i++) if (UE[i]) wide[L[i]] = 1;
+    ue.delete(); k5.delete();
     const keep = new Uint8Array(nl);
     const minArea = 10 * ppm * ppm;
-    for (let l = 1; l < nl; l++) keep[l] = touch[l] && cnt[l] >= minArea && sum[l] / cnt[l] >= 4 ? 1 : 0;
+    // keep a part that is textured, or plainly not paper-coloured (smooth polished metal)
+    for (let l = 1; l < nl; l++) keep[l] = touch[l] && cnt[l] >= minArea && (sum[l] / cnt[l] >= 4 || (wide[l] && off[l] / cnt[l] >= 12)) ? 1 : 0;
     const extra = cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8U);
     const xd = extra.data;
     for (let i = 0; i < L.length; i++) if (keep[L[i]]) xd[i] = 255;
@@ -473,7 +490,7 @@
     cv.bitwise_and(extra, u0, extra);
     cv.bitwise_or(mask, extra, mask);
     fillHoles(cv, mask);
-    for (const m of [g, e, k3, u, u0, kerC, notMask, ker, gf, g2, mu, mu2, pm, pf, gp, dm, labels]) m.delete();
+    for (const m of [g, e, k3, kr, u, u0, kerC, notMask, ker, gf, g2, mu, mu2, pm, pf, gp, dm, labels]) m.delete();
     return extra;
   }
 
