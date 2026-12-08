@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 11:00</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 11:30</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -561,7 +561,8 @@ function runPipeline(threshold, label) {
   const nSheet = Object.keys(geo().markers).length;
   if (R.sheet.used && R.sheet.used.length < nSheet - 2) q.push(`<span class="warn">only ${R.sheet.used.length} of ${nSheet} sheet markers read: sizes are less certain, retake with the whole sheet sharp and in view</span>`);
   const blur = Math.max(0, ...(R.blurMm || []).filter((v) => v != null));
-  if (blur > 0.8) q.push(`<span class="warn">photo is blurred (edges smeared over ${blur.toFixed(1)} mm): sizes may be off by a mm or more. Retake: tap the tool to focus and hold the phone still</span>`);
+  // judged in photo pixels too: at low resolution even a sharp edge spans a mm (sharp phone photos: 2-6 px)
+  if (blur > 0.8 && blur * R.sheet.pxPerMm > 8) q.push(`<span class="warn">photo is blurred (edges smeared over ${blur.toFixed(1)} mm): sizes may be off by a mm or more. Retake: tap the tool to focus and hold the phone still</span>`);
   if (R.shadowCut > 20) q.push(`trimmed ${Math.round(R.shadowCut)} mm² of cast shadow`);
   if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check each sits centred on its footprint</span>');
   $('qualityNote').innerHTML = q.join(' · ');
@@ -658,7 +659,9 @@ function drawReview() {
     // 3. cut line = footprint + clearance
     ctx.lineWidth = 2.6 * dpr; for (const c of t.cut) { path(lift(c)); ctx.stroke(); }
     ctx.fillStyle = col; ctx.font = `${Math.round(13 * devicePixelRatio)}px system-ui`;
-    const bb = bboxOf(t.outline); const [lx, ly] = P([bb.x0, bb.y0 - 2]); ctx.fillText(toolSettings[i].name, lx, ly);
+    const bb = bboxOf(t.outline); let [lx, ly] = P([bb.x0, bb.y0 - 2]);
+    if (ly < 16 * dpr) ly = P([bb.x0, bb.y1 + 2])[1] + 12 * dpr;
+    ctx.fillText(toolSettings[i].name, Math.max(4 * dpr, lx), ly);
   });
   // legend
   if (R.tools.length) {
@@ -668,9 +671,20 @@ function drawReview() {
       ['thick', COLORS[0], `cut line (outline + ${S.clearance} mm)`]];
     ctx.font = `${fs}px system-ui`;
     const bw = Math.max(...items.map((it) => ctx.measureText(it[2]).width)) + 44 * dpr, bh = lh * items.length + 8 * dpr;
-    ctx.fillStyle = 'rgba(255,255,255,.88)'; ctx.fillRect(6 * dpr, 6 * dpr, bw, bh);
+    // put the legend in the corner where it covers the least of the tools (cut lines, outlines, labels)
+    const m6 = 6 * dpr, pts = [];
+    R.tools.forEach((t, i) => {
+      for (const c of t.cut) for (const q of c) pts.push(P(q));
+      for (const q of R.raw[i]) pts.push(P(q));
+      const bb = bboxOf(t.outline); const [a, b] = P([bb.x0, bb.y0 - 2]); pts.push([a, b], [a + 60 * dpr, b], [a, b - 14 * dpr], [a + 60 * dpr, b - 14 * dpr]);
+    });
+    const corners = [[m6, m6], [cvs.width - bw - m6, m6], [m6, cvs.height - bh - m6], [cvs.width - bw - m6, cvs.height - bh - m6]];
+    const cover = ([lx, ly]) => pts.reduce((n, [a, b]) => n + (a >= lx - 4 * dpr && a <= lx + bw + 4 * dpr && b >= ly - 4 * dpr && b <= ly + bh + 4 * dpr ? 1 : 0), 0);
+    let [Lx, Ly] = corners[0], best = Infinity;
+    for (const c of corners) { const n = cover(c); if (n < best) { best = n; [Lx, Ly] = c; } }
+    ctx.fillStyle = 'rgba(255,255,255,.88)'; ctx.fillRect(Lx, Ly, bw, bh);
     items.forEach(([kind, c, label], j) => {
-      const y = 6 * dpr + 4 * dpr + lh * (j + 0.5), x = 12 * dpr;
+      const y = Ly + 4 * dpr + lh * (j + 0.5), x = Lx + 6 * dpr;
       ctx.strokeStyle = c; ctx.lineWidth = (kind === 'thick' ? 2.6 : 1.6) * dpr; ctx.setLineDash(kind === 'dash' ? [5 * dpr, 4 * dpr] : []);
       if (kind === 'dash') { ctx.strokeStyle = '#000'; ctx.lineWidth = 3 * dpr; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 24 * dpr, y); ctx.stroke(); ctx.strokeStyle = c; ctx.lineWidth = 1.4 * dpr; }
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 24 * dpr, y); ctx.stroke(); ctx.setLineDash([]);
