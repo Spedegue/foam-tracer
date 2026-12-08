@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 13:00</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 14:00</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -168,6 +168,11 @@
       <label class="dim" style="cursor:pointer"><input type="file" id="fileSide" accept="image/*" capture="environment" hidden><span style="text-decoration:underline">side photo from file</span></label>
       <span class="dim" id="sideNote">Measures thickness: lay or stand each tool on its side on the sheet and scan again.</span>
     </div>
+    <div class="row" id="twoRow">
+      <button id="btnTwo">Add 2nd photo</button>
+      <label class="dim" style="cursor:pointer"><input type="file" id="fileTwo" accept="image/*" capture="environment" hidden><span style="text-decoration:underline">2nd photo from file</span></label>
+      <span class="dim" id="twoNote">Measures thickness without touching the tools: take another photo with the phone moved about 10 cm to one side.</span>
+    </div>
   </div>
   <div class="row">
     <label>Clearance <input type="number" id="clearance2" step="0.5"> mm</label>
@@ -240,10 +245,12 @@ let stream = null, track = null, liveTimer = null, goodSince = 0, capturing = fa
 const work = document.createElement('canvas');
 
 $('btnScan').onclick = startScan;
-$('btnCancel').onclick = () => { stopScan(); if (sideMode) { sideMode = false; show('review'); } };
+$('btnCancel').onclick = () => { stopScan(); if (sideMode || twoMode) { sideMode = false; twoMode = false; show('review'); } };
 $('btnShoot').onclick = () => capture(true);
 
 let sideMode = false; // the next capture is a side scan for the tools on the review screen
+let twoMode = false;  // the next capture is a 2nd top-down photo from another spot (tools not moved)
+const TWO_MIN_MM = 70; // how far the lens must move between the two photos
 async function startScan() {
   show('scan');
   try {
@@ -309,7 +316,13 @@ function liveLoop() {
     } catch (e) { console.error(e); }
     img.delete();
     if (r) {
+      if (twoMode && R && R.ok && R.blocks.ok) {
+        // 2nd photo: the lens must have moved well sideways from where the 1st photo was taken
+        const moved = r.blocks && r.blocks.ok ? Math.hypot(r.blocks.C[0] - R.blocks.C[0], r.blocks.C[1] - R.blocks.C[1]) : 0;
+        if (moved < TWO_MIN_MM) { r.allOk = false; r.twoMsg = `Move the phone sideways<small>about 10 cm from where the 1st photo was taken (moved ${(moved / 10).toFixed(0)} cm so far). Keep it level, and don't touch the tools.</small>`; }
+      }
       drawChecks(r);
+      if (r.twoMsg && !GUIDE_ORDER.some((k) => !r.checks[k].ok && !r.checks[k].advisory)) { const g = $('guide'); g.classList.remove('tip'); g.innerHTML = r.twoMsg; g.style.display = 'block'; }
       drawOverlay(r, scale);
       const now = performance.now();
       if (r.allOk) { if (!goodSince) goodSince = now; } else goodSince = 0;
@@ -524,11 +537,12 @@ let R = null;            // result of processStill
 let toolSettings = [];   // per contour: {name, preset, thickness, notches: [[x,y,d]]}
 let seeds = [];          // GrabCut taps (sheet mm)
 let srcMat = null;
-let lastPhotoCanvas = null, lastSideCanvas = null; // the captured still, so it can be saved for debugging / re-processing
+let lastPhotoCanvas = null, lastSideCanvas = null, lastTwoCanvas = null; // the captured still, so it can be saved for debugging / re-processing
 
 async function processBitmap(bmp, label) {
   if (!cv) return;
   if (sideMode) { sideMode = false; return processSide(bmp); }
+  if (twoMode) { twoMode = false; return processTwo(bmp); }
   status('Processing…');
   show('review');
   await new Promise((r) => setTimeout(r, 30));
@@ -537,7 +551,7 @@ async function processBitmap(bmp, label) {
   lastPhotoCanvas = c;
   if (srcMat) srcMat.delete();
   srcMat = cv.matFromImageData(ctx.getImageData(0, 0, c.width, c.height));
-  seeds = []; toolSettings = []; lastSideCanvas = null;
+  seeds = []; toolSettings = []; lastSideCanvas = null; lastTwoCanvas = null;
   runPipeline(null, label);
 }
 
@@ -578,6 +592,7 @@ function effThickness(i) {
   if (t.preset === 'none') return { T: 0, src: 'none' };
   if (S.manualT === 'shown' && t.thickness != null && !isNaN(t.thickness)) return { T: t.thickness, src: 'manual' };
   if (t.sideT != null) return { T: t.sideT, src: 'side' };
+  if (t.twoT != null) return { T: t.twoT, src: 'two' };
   if (t.preset === 'rounded') return { T: Core.roundedThickness(R.raw[i], R.blocks), src: 'round' };
   const a = R.thick && R.thick[i];
   if (a && a.T != null) return { T: a.T, src: 'walls' };
@@ -617,15 +632,18 @@ function thickNote(i) {
   const v = `<b>${e.T.toFixed(0)} mm</b>`;
   if (e.src === 'manual') return `Thickness ${v} (typed override)`;
   if (e.src === 'side') return `Thickness ${v}, from the side scan`;
+  if (e.src === 'two') return `Thickness ${v}, from the two photos`;
   if (e.src === 'round') return `Thickness ${v}, the round tool's width`;
   if (e.src === 'walls') return `Thickness ${v}, read from its side walls`;
   if (e.src === 'none') return 'No height correction';
   if (e.src === 'stroke') return `Thickness ${v}, estimated from its width. A side scan is more exact if the tool can lie on its side.`;
-  return `<span class="warn">Thickness needed: tap <b>Add side scan</b> below.</span>`;
+  return `<span class="warn">Thickness needed: tap <b>Add 2nd photo</b> below (or a side scan).</span>`;
 }
 function updateSideRow() {
   const need = toolSettings.some((_, i) => ['needed', 'stroke'].includes(effThickness(i).src));
-  $('btnSide').classList.toggle('primary', need);
+  // the 2nd photo is the easy route (nothing to move), so that is the one highlighted
+  $('btnTwo').classList.toggle('primary', need);
+  $('btnSide').classList.toggle('primary', false);
 }
 const bboxOf = (p) => p.reduce((b, [x, y]) => ({ x0: Math.min(b.x0, x), y0: Math.min(b.y0, y), x1: Math.max(b.x1, x), y1: Math.max(b.y1, y) }), { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 });
 
@@ -741,6 +759,40 @@ function syncLinesOn() { document.querySelectorAll('#linesOn button').forEach((b
 document.querySelectorAll('#linesOn button').forEach((b) => b.onclick = () => { S.linesOn = b.dataset.v; save(); syncLinesOn(); if (R && R.ok) drawReview(); });
 syncLinesOn();
 $('btnSide').onclick = () => { if (!R || !R.ok) return; sideMode = true; startScan(); };
+$('btnTwo').onclick = () => { if (!R || !R.ok) return; twoMode = true; startScan(); };
+$('fileTwo').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const bmp = await createImageBitmap(f); e.target.value = '';
+  await processTwo(bmp);
+};
+
+// 2nd photo from another spot, tools untouched: each photo's blocks give its own lens position,
+// and the thickness is the one at which both height-corrected outlines agree.
+async function processTwo(bmp) {
+  show('review'); status('Measuring thickness…');
+  await new Promise((r) => setTimeout(r, 30));
+  const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(bmp, 0, 0);
+  lastTwoCanvas = c;
+  const m = cv.matFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+  const r2 = Core.processStill(cv, ClipperLib, m, geo(), { heights: heights(), ppm: 8, minAreaMm2: 150, tools: [] }, detector);
+  m.delete();
+  if (!r2.ok) { $('twoNote').innerHTML = `<span class="err">2nd photo: could not read the sheet (${r2.reason}). Try again.</span>`; status('Ready'); return; }
+  r2.top.delete(); r2.mask.delete();
+  const byPreset = {};
+  for (const pr of ['flat', 'rounded']) byPreset[pr] = Core.twoViewThickness(R.raw, R.blocks, r2.raw, r2.blocks, { preset: pr });
+  let got = 0, n = 0, why = '';
+  toolSettings.forEach((t, i) => {
+    if (t.preset === 'none') return;
+    n++;
+    const res = byPreset[t.preset === 'rounded' ? 'rounded' : 'flat'][i];
+    if (res && res.T != null) { t.twoT = res.T; got++; } else if (res && res.reason) why = res.reason;
+  });
+  $('twoNote').innerHTML = got === n
+    ? `2nd photo read ${got} thickness${got > 1 ? 'es' : ''}.`
+    : `<span class="warn">2nd photo measured ${got} of ${n} tools${why ? `: ${why}` : ''}.</span>`;
+  rebuild(); status('Ready');
+}
 $('fileSide').onchange = async (e) => {
   const f = e.target.files[0]; if (!f) return;
   const bmp = await createImageBitmap(f); e.target.value = '';
@@ -798,6 +850,7 @@ $('btnPhoto').onclick = () => {
   const st = stamp();
   if (lastPhotoCanvas) saveCanvas(lastPhotoCanvas, `foam-scan-${st}.jpg`);
   if (lastSideCanvas) setTimeout(() => saveCanvas(lastSideCanvas, `foam-scan-${st}-side.jpg`), 400);
+  if (lastTwoCanvas) setTimeout(() => saveCanvas(lastTwoCanvas, `foam-scan-${st}-2nd.jpg`), 800);
 };
 window.addEventListener('resize', () => { if (R && R.ok && $('review').classList.contains('active')) drawReview(); });
 </script>

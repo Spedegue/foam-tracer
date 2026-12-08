@@ -1240,6 +1240,67 @@
     });
   }
 
+  /**
+   * Thickness from two top-down photos taken from different spots (the tool not moved). Each
+   * photo's blocks give its own camera point C and height D. A tool's top edge lands in a
+   * different place on the sheet in each view, by an amount set by its height alone, so the
+   * right thickness is the one at which both height-corrected outlines agree. raw1/raw2 are the
+   * traced outlines (sheet mm) of each photo; tools are paired by nearest centre.
+   * Returns per raw1 tool {T, Tsd, rmsMm, sharpness, baselineMm, reason}.
+   */
+  function twoViewThickness(raw1, blocks1, raw2, blocks2, opts = {}) {
+    if (!blocks1 || !blocks1.ok || !blocks2 || !blocks2.ok) return raw1.map(() => ({ T: null, reason: 'reference blocks not found in both photos' }));
+    const baseline = hypot(blocks1.C[0] - blocks2.C[0], blocks1.C[1] - blocks2.C[1]);
+    const cen = (c) => c.reduce((a, q) => [a[0] + q[0] / c.length, a[1] + q[1] / c.length], [0, 0]);
+    const thin = (c, n) => { const k = Math.max(1, Math.floor(c.length / n)); return c.filter((_, i) => i % k === 0); };
+    const distTo = (q, poly) => {
+      let best = Infinity;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const ax = poly[j][0], ay = poly[j][1], bx = poly[i][0] - ax, by = poly[i][1] - ay;
+        const L = bx * bx + by * by;
+        let t = L ? ((q[0] - ax) * bx + (q[1] - ay) * by) / L : 0; t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const dx = q[0] - ax - t * bx, dy = q[1] - ay - t * by, d = dx * dx + dy * dy;
+        if (d < best) best = d;
+      }
+      return best;
+    };
+    const c2 = raw2.map(cen);
+    const preset = opts.preset || 'flat';
+    return raw1.map((r1) => {
+      const m = cen(r1);
+      let j = -1, bd = Infinity;
+      c2.forEach((c, k) => { const d = hypot(c[0] - m[0], c[1] - m[1]); if (d < bd) { bd = d; j = k; } });
+      if (j < 0 || bd > 30) return { T: null, baselineMm: baseline, reason: 'tool not found in the second photo (keep it still)' };
+      const s1 = thin(smoothClosed(r1, 3), 400), s2 = thin(smoothClosed(raw2[j], 3), 400);
+      const sizeOf = (c) => { const r = rectDims(c); return r.w; };
+      const Tmax = Math.min(150, 0.4 * Math.min(blocks1.D, blocks2.D), 1.05 * Math.max(sizeOf(s1), sizeOf(s2)) * 4);
+      const score = (T) => {
+        const a = thin(correctParallax(s1, blocks1.C, blocks1.D, preset, T), 160);
+        const b = thin(correctParallax(s2, blocks2.C, blocks2.D, preset, T), 160);
+        const pa = thin(a, 400), pb = thin(b, 400);
+        let t = 0;
+        for (const q of a) t += distTo(q, pb);
+        for (const q of b) t += distTo(q, pa);
+        return t / (a.length + b.length); // mean squared distance, mm2
+      };
+      const sc = [];
+      for (let T = 0; T <= Tmax + 1e-9; T += 1) sc.push([T, score(T)]);
+      let bi = 0; sc.forEach((x, i) => { if (x[1] < sc[bi][1]) bi = i; });
+      // refine around the best step in 0.2 mm
+      let best = sc[bi];
+      for (let T = Math.max(0, sc[bi][0] - 1); T <= sc[bi][0] + 1 + 1e-9; T += 0.2) { const v = score(T); if (v < best[1]) best = [T, v]; }
+      // how clearly the minimum stands out: score 5 mm away vs at the minimum
+      const away = Math.min(score(Math.max(0, best[0] - 5)) , score(best[0] + 5));
+      const rms = Math.sqrt(best[1]);
+      const sharp = Math.sqrt(away) - rms; // mm the outlines move apart for 5 mm of thickness error
+      const Tsd = 5 * Math.max(rms, 0.1) / Math.max(sharp, 1e-3); // rough 1-sigma of the thickness
+      let reason = '';
+      if (sharp < 0.08 || Tsd > 3 + 0.15 * best[0]) reason = 'photos taken too close together: move the phone further sideways for the second photo';
+      else if (rms > 1.5) reason = 'the two outlines do not match (did the tool move?)';
+      return { T: reason ? null : Math.round(best[0] * 10) / 10, Tbest: best[0], Tsd, rmsMm: rms, sharpness: sharp, baselineMm: baseline, reason };
+    });
+  }
+
   function buildOutlines(ClipperLib, raw, blocks, settings) {
     const ppm = settings.ppm || 8;
     return raw.map((c, i) => {
@@ -1337,7 +1398,7 @@
   return {
     liveCheck,
     applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
-    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, strokeThickness, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, strokeThickness, twoViewThickness, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
     offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
   };
 });

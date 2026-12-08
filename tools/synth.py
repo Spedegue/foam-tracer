@@ -227,6 +227,16 @@ def scenarios(geo):
     yield "puck_offset", Cam([mx - 30, my + 5, 600], yaw=90), [
         dict(kind="puck", thickness=16, center=[mx, my], radius=34, gray=70, wall_gray=55),
     ], H, {}
+    # second views of the same scenes from another camera spot (two-photo thickness tests)
+    yield "spanner_walls_b", Cam([mx - 60, my - 40, 600], yaw=90), [
+        dict(kind="prism", thickness=9, outline=spanner(mx - 20, my, L=160, ang=85).tolist(), gray=150, wall_gray=95),
+    ], H, {}
+    yield "puck_offset_b", Cam([mx + 50, my - 40, 560], yaw=90), [
+        dict(kind="puck", thickness=16, center=[mx, my], radius=34, gray=70, wall_gray=55),
+    ], H, {}
+    yield "disc_offset_b", Cam([mx + 45, my + 50, 580], yaw=90), [
+        dict(kind="prism", thickness=15, outline=disc, gray=70, wall_gray=40),
+    ], H, {}
     yield "uneven_light", Cam([mx + 30, my, 750], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx - 15, my, L=170, ang=85).tolist()),
         dict(kind="rod", thickness=25, p0=[mx + 35, my - 55], p1=[mx + 35, my + 70], gray=140),
