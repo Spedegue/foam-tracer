@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 10:30</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 11:00</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -447,11 +447,31 @@ function drawLevel(ctx, r, [cx, cy], [x, y], box) {
   ctx.restore();
 }
 
+// Sharpness of an image (bitmap, video or canvas) on a common scale (long side 1280 px, middle 70%),
+// so the still can be compared with the live view that passed the checks.
+function frameSharp(src) {
+  const w = src.videoWidth || src.width, h = src.videoHeight || src.height;
+  const k = Math.min(1, 1280 / Math.max(w, h));
+  const c = document.createElement('canvas'); c.width = Math.round(w * k); c.height = Math.round(h * k);
+  const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.drawImage(src, 0, 0, c.width, c.height);
+  const m = cv.matFromImageData(ctx.getImageData(0, 0, c.width, c.height));
+  const g = new cv.Mat(); cv.cvtColor(m, g, cv.COLOR_RGBA2GRAY); m.delete();
+  const v = Core.sharpness(cv, g, new cv.Rect(Math.round(0.15 * c.width), Math.round(0.15 * c.height), Math.round(0.7 * c.width), Math.round(0.7 * c.height)));
+  g.delete();
+  return v;
+}
+
 async function capture(manual) {
   if (capturing) return; capturing = true;
   $('hold').textContent = 'Capturing…'; $('hold').style.display = 'block';
   let bitmap = null, how = '';
   try {
+    const v = $('video');
+    // The live view passed the checks, but the full-size still is a separate shot: the phone can
+    // refocus or re-meter for it (more so with the flash) and fire before focus has settled.
+    // Compare each still with the live view and take it again if it came out blurred.
+    let liveSharp = 0, liveFrame = null;
+    try { liveFrame = await createImageBitmap(v); liveSharp = frameSharp(liveFrame); } catch (e) {}
     if (hasImageCapture && track) {
       try {
         const ic = new ImageCapture(track);
@@ -466,16 +486,25 @@ async function capture(manual) {
           if (torchOn && fl.includes('flash')) opts.fillLightMode = 'flash';
           else if (!torchOn && fl.includes('off')) opts.fillLightMode = 'off';
         } catch (e) {}
-        const blob = await ic.takePhoto(opts);
-        bitmap = await createImageBitmap(blob);
-        how = 'takePhoto';
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const blob = await ic.takePhoto(opts);
+          const b = await createImageBitmap(blob);
+          const sh = liveSharp ? frameSharp(b) : 1;
+          if (!liveSharp || sh >= 0.5 * liveSharp) { bitmap = b; how = attempt > 1 ? `takePhoto (try ${attempt})` : 'takePhoto'; break; }
+          console.warn(`still ${attempt} blurred: sharpness ${sh.toFixed(0)} vs live ${liveSharp.toFixed(0)}`);
+          b.close && b.close();
+          $('hold').textContent = 'Photo was blurred, taking it again…';
+          await new Promise((r) => setTimeout(r, 400));
+        }
       } catch (e) { console.warn('takePhoto failed, using video frame', e); }
     }
     if (!bitmap) {
-      const v = $('video');
-      bitmap = await createImageBitmap(v);
-      how = 'video frame';
+      // no usable still: fall back to the live frame that passed the checks
+      bitmap = liveFrame || await createImageBitmap(v);
+      liveFrame = null;
+      how = hasImageCapture ? 'video frame (stills came out blurred)' : 'video frame';
     }
+    if (liveFrame && liveFrame !== bitmap && liveFrame.close) liveFrame.close();
   } finally {
     stopScan();
     $('hold').textContent = 'Hold still…';
