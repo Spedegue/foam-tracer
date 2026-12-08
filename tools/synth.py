@@ -7,7 +7,7 @@ World frame: sheet mm (x right, y down on the paper), Z up from the paper.
 Each scenario writes <name>.jpg and <name>.truth.json (camera + the true top-down outline of
 each tool, which is what the foam pocket should follow).
 """
-import json
+import json, math
 import sys
 from pathlib import Path
 
@@ -139,6 +139,13 @@ def tool_slices(tool, dz=0.25):
         poly = np.asarray(tool["outline"], float)
         for z in np.arange(0, T + 1e-6, dz):
             yield z, poly
+    elif tool["kind"] == "puck":
+        # disc of radius R with a fully rounded (bullnose) rim
+        c, R, re = np.asarray(tool["center"], float), tool["radius"], T / 2
+        ang = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+        for z in np.arange(0, T + 1e-6, dz):
+            r = R - re + np.sqrt(max(re * re - (z - re) ** 2, 0))
+            yield z, c + r * np.c_[np.cos(ang), np.sin(ang)]
     elif tool["kind"] == "rod":
         p0, p1 = np.asarray(tool["p0"], float), np.asarray(tool["p1"], float)
         d = (p1 - p0) / np.linalg.norm(p1 - p0)
@@ -152,6 +159,9 @@ def tool_slices(tool, dz=0.25):
 def true_outline(tool):
     if tool["kind"] == "prism":
         return np.asarray(tool["outline"], float)
+    if tool["kind"] == "puck":
+        ang = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+        return np.asarray(tool["center"], float) + tool["radius"] * np.c_[np.cos(ang), np.sin(ang)]
     p0, p1 = np.asarray(tool["p0"], float), np.asarray(tool["p1"], float)
     d = (p1 - p0) / np.linalg.norm(p1 - p0)
     n = np.array([-d[1], d[0]]) * tool["thickness"] / 2
@@ -209,6 +219,13 @@ def scenarios(geo):
     ], H, {}
     yield "box_overhead", Cam([mx, my, 620], yaw=90), [
         dict(kind="prism", thickness=44.8, outline=box, gray=75, wall_gray=35),
+    ], H, {}
+    disc = [[mx + 34 * math.cos(a), my + 34 * math.sin(a)] for a in [i * 2 * math.pi / 180 for i in range(180)]]
+    yield "disc_offset", Cam([mx - 30, my + 5, 600], yaw=90), [
+        dict(kind="prism", thickness=15, outline=disc, gray=70, wall_gray=40),
+    ], H, {}
+    yield "puck_offset", Cam([mx - 30, my + 5, 600], yaw=90), [
+        dict(kind="puck", thickness=16, center=[mx, my], radius=34, gray=70, wall_gray=55),
     ], H, {}
     yield "uneven_light", Cam([mx + 30, my, 750], yaw=90), [
         dict(kind="prism", thickness=10, outline=spanner(mx - 15, my, L=170, ang=85).tolist()),
