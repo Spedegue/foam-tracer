@@ -1147,7 +1147,7 @@
    * Fallback thickness when nothing better is known: the width of the tool's slender part. Many
    * tools (wire handles, rods, screwdriver shafts, keys) are about as thick as their narrow parts
    * are wide. Taken as the median of twice the distance-to-edge along the outline's
-   * medial ridge, ignoring tiny maxima from edge jaggies. Returns mm.
+   * medial ridge, ignoring tiny maxima from edge jaggies. Returns mm, or null when the tool has no slender part.
    */
   function strokeThickness(cv, contourMm, ppm = 8) {
     const bb = contourMm.reduce((b, [x, y]) => [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y)], [1e9, 1e9, -1e9, -1e9]);
@@ -1165,7 +1165,14 @@
     m.delete(); d.delete();
     if (vals.length < 10) return null;
     vals.sort((a, b) => a - b);
-    return Math.round(20 * vals[Math.floor(vals.length * 0.5)] / ppm) / 10;
+    const r = vals[Math.floor(vals.length * 0.5)];
+    // only for tools that have a slender part: the ridge must run at about that width for a good
+    // length (4x the width). A disc or a block has no such part, and its width says nothing of
+    // its thickness.
+    const len = vals.filter((v) => v > 0.75 * r && v < 1.25 * r).length / ppm;
+    if (globalThis.process?.env?.DBGS) console.log('stroke', (2 * r / ppm).toFixed(1), 'ridge len', len.toFixed(0));
+    if (len < 4 * (2 * r / ppm)) return null;
+    return Math.round(20 * r / ppm) / 10;
   }
 
   function rectDims(poly) {
