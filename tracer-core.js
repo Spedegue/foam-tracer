@@ -932,7 +932,8 @@
       });
     }
     const res = { ok: true, dets, sheet, blocks, tilt, ppm, top, mask: seg.mask, threshold: seg.threshold, shadowCut: seg.shadowCut, edgeAdded: seg.edgeAdded, raw, droppedNearBlocks,
-      thick: raw.map((c) => { const e = estimateThickness(cv, top, c, blocks, ppm); delete e.scores; return e; }) };
+      thick: raw.map((c) => { const e = estimateThickness(cv, top, c, blocks, ppm); delete e.scores; return e; }),
+      blurMm: raw.map((c) => edgeBlurMm(cv, top, c, ppm)) };
     res.tools = buildOutlines(ClipperLib, raw, blocks, settings);
     res.ms = Date.now() - t0;
     return res;
@@ -1038,6 +1039,48 @@
   }
 
   /** Minimum-area bounding rectangle (rotating calipers on the hull): {w (short), l (long), angle}. */
+  /**
+   * How smeared the tool's outline is in the photo: median width (mm) over which the brightness
+   * crosses the edge (contrast / steepest slope, about the 10-90% width), along the outline normals. A sharp
+   * phone photo gives well under 1 mm; a blurred one (out of focus or shaken) several mm, and the
+   * edge position, so the size, is then uncertain by about half that.
+   */
+  function edgeBlurMm(cv, topRGBA, contourMm, ppm) {
+    const g = new cv.Mat();
+    cv.cvtColor(topRGBA, g, cv.COLOR_RGBA2GRAY);
+    const W = g.cols, H = g.rows, G = g.data;
+    const at = (x, y) => {
+      const xi = Math.floor(x), yi = Math.floor(y);
+      if (xi < 0 || yi < 0 || xi >= W - 1 || yi >= H - 1) return NaN;
+      const fx = x - xi, fy = y - yi, i = yi * W + xi;
+      return (G[i] * (1 - fx) + G[i + 1] * fx) * (1 - fy) + (G[i + W] * (1 - fx) + G[i + W + 1] * fx) * fy;
+    };
+    const n = contourMm.length, widths = [];
+    const step = Math.max(1, Math.floor(n / 120)), R = 6, ds = 0.1; // profile ±6 mm in 0.1 mm steps
+    for (let k = 0; k < n; k += step) {
+      const p = contourMm[k], a = contourMm[(k - 2 + n) % n], b = contourMm[(k + 2) % n];
+      let tx = b[0] - a[0], ty = b[1] - a[1]; const tl = Math.hypot(tx, ty); if (!tl) continue;
+      const nx = -ty / tl, ny = tx / tl;
+      const prof = [];
+      for (let s = -R; s <= R + 1e-9; s += ds) prof.push(at((p[0] + nx * s) * ppm, (p[1] + ny * s) * ppm));
+      if (prof.some(isNaN)) continue;
+      // steepest step along the profile, and the brightness either side of it (0.5-2 mm away)
+      let best = 0, bi = 0;
+      for (let i = 2; i < prof.length - 2; i++) { const d = Math.abs(prof[i + 2] - prof[i - 2]) / (4 * ds); if (d > best) { best = d; bi = i; } }
+      const i5 = Math.round(0.5 / ds), i20 = Math.round(2 / ds);
+      if (bi - i20 < 0 || bi + i20 >= prof.length) continue;
+      const mean = (u, v) => { let t = 0; for (let i = u; i <= v; i++) t += prof[i]; return t / (v - u + 1); };
+      const c = Math.abs(mean(bi + i5, bi + i20) - mean(bi - i20, bi - i5));
+      if (c < 40) continue; // too little contrast here to judge
+      // for a blurred step the 10-90% width is about contrast / steepest slope
+      widths.push(c / best);
+    }
+    g.delete();
+    if (widths.length < 20) return null;
+    widths.sort((u, v) => u - v);
+    return Math.round(widths[Math.floor(widths.length / 2)] * 100) / 100;
+  }
+
   function rectDims(poly) {
     const h = convexHull(poly);
     let best = null;
@@ -1200,7 +1243,7 @@
   return {
     liveCheck,
     applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
-    warpTopDown, segment, grabcutRefine, estimateThickness, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
     offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
   };
 });

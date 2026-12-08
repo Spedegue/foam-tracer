@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-04 13:30</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 10:30</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -529,6 +529,10 @@ function runPipeline(threshold, label) {
   else q.push('<span class="warn">reference blocks not found: no height correction</span>');
   if (R.droppedNearBlocks) q.push(`ignored ${R.droppedNearBlocks} shape${R.droppedNearBlocks > 1 ? 's' : ''} touching a block (shadow): keep tools clear of the blocks`);
   if (R.sheet.pxPerMm < 3) q.push('<span class="warn">low resolution: zoom in or move closer</span>');
+  const nSheet = Object.keys(geo().markers).length;
+  if (R.sheet.used && R.sheet.used.length < nSheet - 2) q.push(`<span class="warn">only ${R.sheet.used.length} of ${nSheet} sheet markers read: sizes are less certain, retake with the whole sheet sharp and in view</span>`);
+  const blur = Math.max(0, ...(R.blurMm || []).filter((v) => v != null));
+  if (blur > 0.8) q.push(`<span class="warn">photo is blurred (edges smeared over ${blur.toFixed(1)} mm): sizes may be off by a mm or more. Retake: tap the tool to focus and hold the phone still</span>`);
   if (R.shadowCut > 20) q.push(`trimmed ${Math.round(R.shadowCut)} mm² of cast shadow`);
   if (R.blocks.ok && R.blocks.n > 1 && R.blocks.fitRmsMm > 1) q.push('<span class="warn">blocks disagree: check each sits centred on its footprint</span>');
   $('qualityNote').innerHTML = q.join(' · ');
