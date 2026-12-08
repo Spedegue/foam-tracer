@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 14:30</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 16:10</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -629,7 +629,7 @@ function renderToolList() {
 }
 function thickNote(i) {
   const t = toolSettings[i];
-  const top = t.topH != null ? `<b>Height ${t.topH.toFixed(0)} mm</b> (top face, from the two photos). ` : '';
+  const top = t.topH != null ? `<b>Height ${t.topH.toFixed(1)} mm</b> (top face, from the two photos). ` : '';
   return top + thickNote0(i);
 }
 function thickNote0(i) {

@@ -9,7 +9,7 @@ const cvp = require('@techstark/opencv-js'); const ClipperLib = require('clipper
   const [first, second] = process.argv.slice(2);
   const r1 = run(first), r2 = run(second);
   const t0 = Date.now();
-  const res = r1.raw.map((c) => Core.topHeightTwoView(cv, r1.top, r1.blocks, r2.top, r2.blocks, c, 8));
+  const res = r1.raw.map((c) => Core.topHeightTwoView(cv, r1.top, r1.blocks, r2.top, r2.blocks, c, 8, JSON.parse(process.env.OPTS || "{}")));
   const edge = Core.twoViewThickness(r1.raw, r1.blocks, r2.raw, r2.blocks, { preset: 'flat' });
-  console.log('top height', JSON.stringify(res.map((x) => ({ H: x.H, spread: x.spread && +x.spread.toFixed(2), n: x.n, reason: x.reason }))), 'edge', edge.map((e) => e.Tbest && e.Tbest.toFixed(1)), (Date.now() - t0) + ' ms');
+  console.log('top height', JSON.stringify(res.map((x) => ({ H: x.H, spread: x.spread && +x.spread.toFixed(2), n: x.n, of: x.of, reason: x.reason }))), 'edge', edge.map((e) => e.Tbest && e.Tbest.toFixed(1)), (Date.now() - t0) + ' ms');
 })();
