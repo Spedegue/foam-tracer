@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 14:00</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 14:30</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -628,11 +628,16 @@ function renderToolList() {
   if (!toolSettings.length) $('toolList').innerHTML = '<p class="dim">No tool found. Try the threshold slider, or tap the tool in "Tap tool" mode.</p>';
 }
 function thickNote(i) {
+  const t = toolSettings[i];
+  const top = t.topH != null ? `<b>Height ${t.topH.toFixed(0)} mm</b> (top face, from the two photos). ` : '';
+  return top + thickNote0(i);
+}
+function thickNote0(i) {
   const e = effThickness(i);
   const v = `<b>${e.T.toFixed(0)} mm</b>`;
   if (e.src === 'manual') return `Thickness ${v} (typed override)`;
   if (e.src === 'side') return `Thickness ${v}, from the side scan`;
-  if (e.src === 'two') return `Thickness ${v}, from the two photos`;
+  if (e.src === 'two') return `Outline edge ${v} up, from the two photos`;
   if (e.src === 'round') return `Thickness ${v}, the round tool's width`;
   if (e.src === 'walls') return `Thickness ${v}, read from its side walls`;
   if (e.src === 'none') return 'No height correction';
@@ -778,7 +783,10 @@ async function processTwo(bmp) {
   const r2 = Core.processStill(cv, ClipperLib, m, geo(), { heights: heights(), ppm: 8, minAreaMm2: 150, tools: [] }, detector);
   m.delete();
   if (!r2.ok) { $('twoNote').innerHTML = `<span class="err">2nd photo: could not read the sheet (${r2.reason}). Try again.</span>`; status('Ready'); return; }
-  r2.top.delete(); r2.mask.delete();
+  r2.mask.delete();
+  // full height of each tool's top face, from its texture matched between the photos
+  toolSettings.forEach((t, i) => { const h = Core.topHeightTwoView(cv, R.top, R.blocks, r2.top, r2.blocks, R.raw[i], R.ppm, { maxPts: 150 }); t.topH = h.H; t.topWhy = h.reason; });
+  r2.top.delete();
   const byPreset = {};
   for (const pr of ['flat', 'rounded']) byPreset[pr] = Core.twoViewThickness(R.raw, R.blocks, r2.raw, r2.blocks, { preset: pr });
   let got = 0, n = 0, why = '';

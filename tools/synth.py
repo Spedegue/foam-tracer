@@ -90,6 +90,22 @@ def render(geo, sheet_png, cam, tools, block_heights, block_offsets=None, seed=0
             # optional distinct side-wall shade: every slice but the top one
             col = tool.get("wall_gray", tool.get("gray", 40)) if j < len(sl) - 1 else tool.get("gray", 40)
             fill(P, col)
+        if tool.get("texture"):
+            # speckle texture fixed to the top face (same in every view), for stereo height tests
+            z, poly = sl[-1]
+            tpm = 10
+            trng = np.random.default_rng(tool.get("texture_seed", 7))
+            tex = trng.integers(0, 255, (int(geo["height_mm"] * tpm / 4) + 1, int(geo["width_mm"] * tpm / 4) + 1)).astype(np.uint8)
+            tex = cv2.resize(tex, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+            tex = cv2.GaussianBlur(tex, (0, 0), 1.5)
+            g0 = tool.get("gray", 40)
+            tex = np.clip(g0 + (tex.astype(np.float32) - 128) * tool["texture"], 0, 255).astype(np.uint8)
+            Ht = cam.plane_h(z) @ np.diag([1 / tpm, 1 / tpm, 1])
+            tw = cv2.warpPerspective(tex, Ht, (IMG_W, IMG_H), flags=cv2.INTER_LINEAR)
+            tm = np.zeros((IMG_H, IMG_W), np.uint8)
+            uv = cam.project(np.column_stack([poly, np.full(len(poly), z)]))
+            cv2.fillPoly(tm, [np.round(uv).astype(np.int32)], 255)
+            img[tm > 0] = tw[tm > 0]
 
     # blocks
     block_offsets = block_offsets or {}
@@ -141,10 +157,12 @@ def tool_slices(tool, dz=0.25):
             yield z, poly
     elif tool["kind"] == "puck":
         # disc of radius R with a fully rounded (bullnose) rim
-        c, R, re = np.asarray(tool["center"], float), tool["radius"], T / 2
+        c, R, re = np.asarray(tool["center"], float), tool["radius"], tool.get("rim", T / 2)
         ang = np.linspace(0, 2 * np.pi, 180, endpoint=False)
         for z in np.arange(0, T + 1e-6, dz):
-            r = R - re + np.sqrt(max(re * re - (z - re) ** 2, 0))
+            # rounded over by radius re at the top and bottom edges, straight wall between
+            dz = max(re - z, z - (T - re), 0)
+            r = R - re + np.sqrt(max(re * re - dz * dz, 0))
             yield z, c + r * np.c_[np.cos(ang), np.sin(ang)]
     elif tool["kind"] == "rod":
         p0, p1 = np.asarray(tool["p0"], float), np.asarray(tool["p1"], float)
@@ -227,6 +245,11 @@ def scenarios(geo):
     yield "puck_offset", Cam([mx - 30, my + 5, 600], yaw=90), [
         dict(kind="puck", thickness=16, center=[mx, my], radius=34, gray=70, wall_gray=55),
     ], H, {}
+    # textured flat-topped cylinder with a rounded rim, 30 mm tall, seen from two spots
+    for nm, pos in (("tpuck_a", [mx - 30, my + 40, 560]), ("tpuck_b", [mx + 50, my - 30, 580])):
+        yield nm, Cam(pos, yaw=90), [
+            dict(kind="puck", thickness=30, center=[mx, my - 20], radius=34.5, rim=5, gray=80, wall_gray=55, texture=0.5),
+        ], H, {}
     # second views of the same scenes from another camera spot (two-photo thickness tests)
     yield "spanner_walls_b", Cam([mx - 60, my - 40, 600], yaw=90), [
         dict(kind="prism", thickness=9, outline=spanner(mx - 20, my, L=160, ang=85).tolist(), gray=150, wall_gray=95),

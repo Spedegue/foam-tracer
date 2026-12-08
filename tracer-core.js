@@ -1301,6 +1301,80 @@
     });
   }
 
+  /**
+   * Height of a tool's top face from two top-down photos (tools not moved), by matching the
+   * face's own texture between the views. A point at height h on the face shows on the sheet
+   * at C + (P - C) * D / (D - h) in each view, so each matched texture patch gives its height.
+   * top1/top2: the photos warped onto the sheet (ppm px per mm); contourMm: the tool's outline
+   * in photo 1. Returns {H (mm, median over patches), spread (mm, IQR/2), n, reason}.
+   */
+  function topHeightTwoView(cv, top1, blocks1, top2, blocks2, contourMm, ppm, opts = {}) {
+    if (!blocks1 || !blocks1.ok || !blocks2 || !blocks2.ok) return { H: null, n: 0, reason: 'reference blocks not found in both photos' };
+    const [C1x, C1y] = blocks1.C, D1 = blocks1.D, [C2x, C2y] = blocks2.C, D2 = blocks2.D;
+    const g1 = new cv.Mat(), g2 = new cv.Mat();
+    cv.cvtColor(top1, g1, cv.COLOR_RGBA2GRAY); cv.cvtColor(top2, g2, cv.COLOR_RGBA2GRAY);
+    const W = g1.cols, Hh = g1.rows;
+    // patches well inside the outline: off the rim and the walls
+    const m = cv.Mat.zeros(Hh, W, cv.CV_8U);
+    fillPoly(cv, m, contourMm, ppm, 255);
+    const inset = Math.round((opts.insetMm ?? 3) * ppm) * 2 + 1;
+    const ke = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(inset, inset));
+    cv.erode(m, m, ke);
+    // patch centres on a 1.5 mm grid inside the face, where there is texture to match
+    const r = Math.round(2 * ppm); // patch half-size: 2 mm
+    const step = Math.round(1.5 * ppm), M = m.data, G1 = g1.data, pts = [];
+    for (let y = r; y < Hh - r; y += step) for (let x = r; x < W - r; x += step) {
+      if (!M[y * W + x]) continue;
+      let s1 = 0, s2 = 0, n = 0;
+      for (let yy = y - r; yy <= y + r; yy += 2) for (let xx = x - r; xx <= x + r; xx += 2) { const v = G1[yy * W + xx]; s1 += v; s2 += v * v; n++; }
+      const sd = Math.sqrt(Math.max(0, s2 / n - (s1 / n) ** 2));
+      if (sd >= (opts.minTexture ?? 6)) pts.push([x, y, sd]);
+    }
+    pts.sort((u, v) => v[2] - u[2]);
+    pts.length = Math.min(pts.length, opts.maxPts ?? 250);
+    const Hmax = Math.min(150, 0.4 * Math.min(D1, D2));
+    const hs = [];
+    // where a point seen at q1 (mm) in view 1 would show in view 2 if it were at height h
+    const pred = (qx, qy, h) => {
+      const k1 = D1 / (D1 - h), k2 = D2 / (D2 - h);
+      const Px = C1x + (qx - C1x) / k1, Py = C1y + (qy - C1y) / k1;
+      return [C2x + (Px - C2x) * k2, C2y + (Py - C2y) * k2];
+    };
+    for (const [x, y] of pts) {
+      if (x - r < 0 || y - r < 0 || x + r >= W || y + r >= Hh) continue;
+      const qx = x / ppm, qy = y / ppm;
+      const a = pred(qx, qy, 0), b = pred(qx, qy, Hmax);
+      const pad = r + Math.round(2 * ppm);
+      const sx0 = Math.max(0, Math.floor(Math.min(a[0], b[0]) * ppm) - pad), sy0 = Math.max(0, Math.floor(Math.min(a[1], b[1]) * ppm) - pad);
+      const sx1 = Math.min(W, Math.ceil(Math.max(a[0], b[0]) * ppm) + pad), sy1 = Math.min(Hh, Math.ceil(Math.max(a[1], b[1]) * ppm) + pad);
+      if (sx1 - sx0 <= 2 * r + 1 || sy1 - sy0 <= 2 * r + 1) continue;
+      const tpl = g1.roi(new cv.Rect(Math.round(x) - r, Math.round(y) - r, 2 * r + 1, 2 * r + 1));
+      const win = g2.roi(new cv.Rect(sx0, sy0, sx1 - sx0, sy1 - sy0));
+      const res = new cv.Mat();
+      cv.matchTemplate(win, tpl, res, cv.TM_CCOEFF_NORMED);
+      const mm = cv.minMaxLoc(res);
+      // sub-pixel peak
+      const R = res.data32F, rw = res.cols, px = mm.maxLoc.x, py = mm.maxLoc.y;
+      let dx = 0, dy = 0;
+      if (px > 0 && px < rw - 1) { const l = R[py * rw + px - 1], c = R[py * rw + px], rr = R[py * rw + px + 1]; const den = l - 2 * c + rr; if (den < 0) dx = 0.5 * (l - rr) / den; }
+      if (py > 0 && py < res.rows - 1) { const u = R[(py - 1) * rw + px], c = R[py * rw + px], d = R[(py + 1) * rw + px]; const den = u - 2 * c + d; if (den < 0) dy = 0.5 * (u - d) / den; }
+      const score = mm.maxVal;
+      tpl.delete(); win.delete(); res.delete();
+      if (score < (opts.minScore ?? 0.8)) continue;
+      const ox = (sx0 + px + dx + r) / ppm, oy = (sy0 + py + dy + r) / ppm; // matched centre in view 2 (mm)
+      // the height whose predicted position is nearest the match; reject if the match is off the path
+      let bh = 0, bd = Infinity;
+      for (let h = 0; h <= Hmax; h += 0.1) { const q = pred(x / ppm, y / ppm, h); const d = (q[0] - ox) ** 2 + (q[1] - oy) ** 2; if (d < bd) { bd = d; bh = h; } }
+      if (Math.sqrt(bd) > 0.5) continue;
+      hs.push(bh);
+    }
+    for (const mt of [g1, g2, m, ke]) mt.delete();
+    if (hs.length < 8) return { H: null, n: hs.length, reason: 'not enough texture on the top to match between the photos' };
+    hs.sort((u, v) => u - v);
+    const q = (f) => hs[Math.floor(f * (hs.length - 1))];
+    return { H: Math.round(q(0.5) * 10) / 10, spread: (q(0.75) - q(0.25)) / 2, n: hs.length, reason: '' };
+  }
+
   function buildOutlines(ClipperLib, raw, blocks, settings) {
     const ppm = settings.ppm || 8;
     return raw.map((c, i) => {
@@ -1398,7 +1472,7 @@
   return {
     liveCheck,
     applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
-    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, strokeThickness, twoViewThickness, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, strokeThickness, twoViewThickness, topHeightTwoView, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
     offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
   };
 });
