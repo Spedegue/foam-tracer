@@ -396,6 +396,10 @@
       // a second pass catches the stubs left where the shadow band turns a corner
       for (let pass = 0; pass < 2; pass++) { const r = cutSoftShadows(cv, gray, mask, ppm); shadowCut += r; if (r < 5) break; }
     }
+    // A clear or pale section between two dark parts of one tool (a pen's clear grip between the
+    // barrel and the cap) is too light for the threshold, so the tool falls apart in two.
+    let bridged = 0;
+    if (opts.bridge !== false) bridged = bridgePale(cv, gray, mask, valid, ppm);
     // Bright or shiny parts (a polished blade, a chrome jaw) can be as light as the paper, so the
     // threshold misses them. Their outline still shows as an edge: take regions that edges close
     // off against a dark blob, provided they are textured rather than smooth like paper or shadow.
@@ -403,7 +407,65 @@
     let added = 0;
     if (opts.edgeFill !== false) { const extra = addEdgeBounded(cv, topRGBA, mask, valid, ppm); added = cv.countNonZero(extra); extra.delete(); }
     gray.delete(); valid.delete();
-    return { mask, threshold: thr, shadowCut, edgeAdded: added };
+    return { mask, threshold: thr, shadowCut, edgeAdded: added, bridged };
+  }
+
+  /**
+   * Join separate blobs through a pale region between them. Candidate: pixels clearly darker than
+   * the paper (by 25+ levels on the flattened image) but missed by the threshold. A piece of it is
+   * added when it touches two separate blobs (each >= 20 mm2) and its own edge against the paper
+   * is sharp, as an object's is; a cast shadow's edge is a soft ramp, and a shadow rarely joins
+   * two parts.
+   */
+  function bridgePale(cv, gray, mask, valid, ppm) {
+    const G = gray.data, V = valid.data, Md = mask.data, N = G.length;
+    const hist = new Uint32Array(256); let tot = 0;
+    for (let i = 0; i < N; i++) if (V[i] && !Md[i]) { hist[G[i]]++; tot++; }
+    let acc = 0, paper = 255;
+    for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= tot / 2) { paper = v; break; } }
+    const pale = new cv.Mat();
+    cv.threshold(gray, pale, paper - 25, 255, cv.THRESH_BINARY_INV);
+    cv.bitwise_and(pale, valid, pale);
+    const notM = new cv.Mat(); cv.bitwise_not(mask, notM); cv.bitwise_and(pale, notM, pale);
+    const k = Math.max(3, Math.round(1.5 * ppm)) | 1;
+    const ker = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k));
+    cv.morphologyEx(pale, pale, cv.MORPH_OPEN, ker);
+    const bl = new cv.Mat(), st = new cv.Mat(), ce = new cv.Mat(), pl = new cv.Mat();
+    const nb = cv.connectedComponentsWithStats(mask, bl, st, ce, 8, cv.CV_32S);
+    const big = new Uint8Array(nb);
+    for (let j = 1; j < nb; j++) big[j] = st.intAt(j, cv.CC_STAT_AREA) >= 20 * ppm * ppm ? 1 : 0;
+    const np = cv.connectedComponents(pale, pl, 8, cv.CV_32S);
+    const W = mask.cols, Hh = mask.rows, B = bl.data32S, P = pl.data32S;
+    // gradient magnitude per px
+    const gx = new cv.Mat(), gy = new cv.Mat();
+    cv.Sobel(gray, gx, cv.CV_32F, 1, 0); cv.Sobel(gray, gy, cv.CV_32F, 0, 1);
+    const GX = gx.data32F, GY = gy.data32F;
+    const touches = Array.from({ length: np }, () => new Set());
+    const edgeG = Array.from({ length: np }, () => []);
+    const R = 2;
+    for (let y = R; y < Hh - R; y++) for (let x = R; x < W - R; x++) {
+      const i = y * W + x, p = P[i]; if (!p) continue;
+      let border = false, nearBlob = false;
+      for (const [dx, dy] of [[R, 0], [-R, 0], [0, R], [0, -R]]) {
+        const j = i + dy * W + dx;
+        const b = B[j]; if (b) { nearBlob = true; if (big[b]) touches[p].add(b); }
+        else if (!P[j]) border = true;
+      }
+      if (border && !nearBlob) edgeG[p].push(Math.hypot(GX[i], GY[i]) / 8);
+    }
+    const keep = new Uint8Array(np);
+    for (let p = 1; p < np; p++) {
+      if (touches[p].size < 2 || edgeG[p].length < 10) continue;
+      const e = edgeG[p].sort((u, v) => u - v);
+      const g75 = e[Math.floor(e.length * 0.75)];
+      if (globalThis.process?.env?.DBGB) console.log('bridge piece', p, 'touches', touches[p].size, 'edge px', e.length, 'grad p50', e[Math.floor(e.length / 2)].toFixed(1), 'p75', g75.toFixed(1));
+      keep[p] = g75 >= 4 ? 1 : 0;
+    }
+    let added = 0;
+    for (let i = 0; i < N; i++) if (keep[P[i]]) { Md[i] = 255; added++; }
+    if (added) { const kc = cv.getStructuringElement(cv.MORPH_ELLIPSE, new cv.Size(k, k)); cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kc); kc.delete(); fillHoles(cv, mask); }
+    for (const m of [pale, notM, ker, bl, st, ce, pl, gx, gy]) m.delete();
+    return added / (ppm * ppm);
   }
 
   function addEdgeBounded(cv, topRGBA, mask, valid, ppm) {
@@ -1081,6 +1143,31 @@
     return Math.round(widths[Math.floor(widths.length / 2)] * 100) / 100;
   }
 
+  /**
+   * Fallback thickness when nothing better is known: the width of the tool's slender part. Many
+   * tools (wire handles, rods, screwdriver shafts, keys) are about as thick as their narrow parts
+   * are wide. Taken as the median of twice the distance-to-edge along the outline's
+   * medial ridge, ignoring tiny maxima from edge jaggies. Returns mm.
+   */
+  function strokeThickness(cv, contourMm, ppm = 8) {
+    const bb = contourMm.reduce((b, [x, y]) => [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y)], [1e9, 1e9, -1e9, -1e9]);
+    const W = Math.ceil((bb[2] - bb[0]) * ppm) + 4, H = Math.ceil((bb[3] - bb[1]) * ppm) + 4;
+    const m = cv.Mat.zeros(H, W, cv.CV_8U);
+    fillPoly(cv, m, contourMm.map(([x, y]) => [x - bb[0] + 2 / ppm, y - bb[1] + 2 / ppm]), ppm, 255);
+    const d = new cv.Mat();
+    cv.distanceTransform(m, d, cv.DIST_L2, 5);
+    const D = d.data32F, vals = [];
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x, v = D[i]; if (v < 0.75 * ppm) continue; // ignore edge-jag maxima (r < 0.75 mm)
+      // ridge: not exceeded across either axis pair
+      if ((v >= D[i - 1] && v >= D[i + 1] && v > Math.min(D[i - 1], D[i + 1]) + 0.3) || (v >= D[i - W] && v >= D[i + W] && v > Math.min(D[i - W], D[i + W]) + 0.3)) vals.push(v);
+    }
+    m.delete(); d.delete();
+    if (vals.length < 10) return null;
+    vals.sort((a, b) => a - b);
+    return Math.round(20 * vals[Math.floor(vals.length * 0.5)] / ppm) / 10;
+  }
+
   function rectDims(poly) {
     const h = convexHull(poly);
     let best = null;
@@ -1243,7 +1330,7 @@
   return {
     liveCheck,
     applyH, invert3, polyArea, scaledGeometry, createDetector, solveSheet, solveBlocks, tiltDeg, sharpness,
-    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
+    warpTopDown, segment, grabcutRefine, estimateThickness, edgeBlurMm, strokeThickness, rectDims, roundedThickness, sideScanThickness, traceContours, smoothClosed, correctParallax, simplifyClosed,
     offsetPolys, toSVG, toDXF, processStill, buildOutlines, blockShadowPolys, convexHull,
   };
 });

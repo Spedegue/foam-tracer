@@ -59,7 +59,7 @@
 <body>
 <header>
   <h1>Foam Tracer</h1>
-  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 11:30</span>
+  <span id="status">Loading OpenCV…</span> <span id="build" class="dim" style="font-size:11px">build 2026-12-08 12:45</span>
 </header>
 
 <!-- ============================================================ HOME -->
@@ -548,6 +548,7 @@ function runPipeline(threshold, label) {
   if (!R.ok) { $('reviewInfo').innerHTML = `<span class="err">Could not read the sheet: ${R.reason}.</span>`; status('Ready'); drawReviewEmpty(); return; }
   if (label) R.label = label; else R.label = (R.label || '');
   // keep per-tool settings when re-thresholding (match by order)
+  R.stroke = R.raw.map((c) => Core.strokeThickness(cv, c));
   toolSettings = R.raw.map((_, i) => toolSettings[i] || { name: `tool_${i + 1}`, preset: S.defPreset, thickness: null, notches: [] }); // null = measure automatically
   $('thr').value = R.threshold; $('thrVal').textContent = R.threshold;
   $('clearance2').value = S.clearance;
@@ -580,6 +581,9 @@ function effThickness(i) {
   if (t.preset === 'rounded') return { T: Core.roundedThickness(R.raw[i], R.blocks), src: 'round' };
   const a = R.thick && R.thick[i];
   if (a && a.T != null) return { T: a.T, src: 'walls' };
+  // no side scan (some tools can't be stood on their side): estimate from the slender part's width
+  const st = R.stroke && R.stroke[i];
+  if (st) return { T: st, src: 'stroke' };
   return { T: S.defT, src: 'needed' };
 }
 function rebuild() {
@@ -616,10 +620,11 @@ function thickNote(i) {
   if (e.src === 'round') return `Thickness ${v}, the round tool's width`;
   if (e.src === 'walls') return `Thickness ${v}, read from its side walls`;
   if (e.src === 'none') return 'No height correction';
+  if (e.src === 'stroke') return `Thickness ${v}, estimated from its width. A side scan is more exact if the tool can lie on its side.`;
   return `<span class="warn">Thickness needed: tap <b>Add side scan</b> below.</span>`;
 }
 function updateSideRow() {
-  const need = toolSettings.some((_, i) => effThickness(i).src === 'needed');
+  const need = toolSettings.some((_, i) => ['needed', 'stroke'].includes(effThickness(i).src));
   $('btnSide').classList.toggle('primary', need);
 }
 const bboxOf = (p) => p.reduce((b, [x, y]) => ({ x0: Math.min(b.x0, x), y0: Math.min(b.y0, y), x1: Math.max(b.x1, x), y1: Math.max(b.y1, y) }), { x0: 1e9, y0: 1e9, x1: -1e9, y1: -1e9 });
